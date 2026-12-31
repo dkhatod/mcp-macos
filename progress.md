@@ -5,8 +5,9 @@ each session. `feature_list.json` is the authoritative feature/status map.
 
 ## 2026-08-31 — Run 6: security gap + docs truthfulness pass
 
-**State:** Security fix landed in `personai-core` (path dep on the sibling
-checkout), docs re-aligned with the code. Not published.
+**State:** Security fix landed in `personai-core`, docs re-aligned with the
+code. **Released:** `personai-core 0.2.0` and `mcp-macos 0.1.10` published to
+crates.io, main + tags v0.2.0 / v0.1.10 pushed.
 
 **Fixed:** soft-gate tokens authorized a payload the user never saw —
 `SoftGate::check` now requires the presented payload to equal the stored
