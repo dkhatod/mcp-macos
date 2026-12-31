@@ -7,6 +7,9 @@
 # Local-only notes
 /ideas.md
 
+# Local agent harness state
+/.pi
+
 # Secrets / environment (insurance — nothing should ever match)
 *.local
 .env
