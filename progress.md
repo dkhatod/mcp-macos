@@ -3,6 +3,30 @@
 Newest entry on top. Read top-to-bottom to reconstruct state; prepend after
 each session. `feature_list.json` is the authoritative feature/status map.
 
+## 2026-08-31 — Run 6: security gap + docs truthfulness pass
+
+**State:** Security fix landed in `personai-core` (path dep on the sibling
+checkout), docs re-aligned with the code. Not published.
+
+**Fixed:** soft-gate tokens authorized a payload the user never saw —
+`SoftGate::check` now requires the presented payload to equal the stored
+one and returns `SafetyError::PayloadMismatch` otherwise (token stays
+unconsumed). Tokens are 32 hex chars instead of 256. Guarded end-to-end by
+`tests/mail.rs::send_token_cannot_change_payload` and three core safety
+tests.
+
+**Docs:** `docs/tools.md` now documents all 30 tools (added mail_config,
+mail_forward, mail_reply, messages_chats, contacts_search, reminders_*,
+calendar_delete) and fixes `include_snippets` default (false);
+`docs/safety.md` + `SECURITY.md` list every gated tool and the payload
+binding; README tool table deduped; architecture/development maps and ADRs
+8–9 updated.
+
+**Verification:** `./init.sh` green (fmt, clippy --all-targets, tests,
+stdio smoke); `personai-core` `cargo test --test safety` 11/11.
+
+**Next:** live acceptance items in feature_list.json; no publishing.
+
 ## 2026-08-25 — Run 5: Messages integration (index surface)
 
 **State:** Built TDD-first (8 red-green cycles), committed locally, binary

@@ -2,7 +2,8 @@
 
 A production-grade [Model Context Protocol](https://modelcontextprotocol.io)
 server that gives any MCP client safe, structured access to Apple Mail,
-Messages, Calendar, Notifications and the Clipboard on macOS.
+Messages, Calendar, Reminders, Contacts, Notifications and the Clipboard on
+macOS.
 
 One Rust binary. One config line. Every tool returns bounded, paginated JSON
 designed for small local-model context windows.
@@ -77,25 +78,26 @@ $ cargo install mcp-macos        # or download a release binary
 |---|---|---|
 | `mail_list_accounts` | List accounts with identity details (email, type) | auto |
 | `mail_list_mailboxes` | List mailboxes per account with counts | auto |
-| `mail_search` | Search message metadata (never bodies) across all accounts by default; optional account/mailbox narrowing; `group_by="sender"/"subject"` aggregates rows into counts with `latest_id` for triage; `include_snippets=false` for fast pages | auto |
+| `mail_config` | Read-only scope doctor: effective folders, default sender, deny-set, state dir | auto |
 | `mail_sync` | Refresh the local mail index (`state_dir/index.db`) incrementally (watermarked) or in full; per-folder commits, resumable | auto |
-| `mail_search` | Search message metadata (never bodies) across all accounts by default; optional account/mailbox narrowing; `group_by="sender"/"subject"` aggregates rows into counts with `latest_id` for triage; `source:"index"` queries the local cache instantly (`data_as_of` freshness marker) | auto |
-| `mail_read` | Read one full message by id — bodies cached on first read (`"cached": true`) | auto |
-| `mail_send` | Send email | soft-gated |
+| `mail_search` | Search message metadata (never bodies) across all accounts by default; `any_of` OR terms, folder/sender scoping, date windows, `group_by="sender"/"subject"` counts with `latest_id` + `distinct_subjects`; `source:"index"` queries the local cache instantly (`data_as_of` freshness marker); snippets off by default | auto |
+| `mail_read` | Read one full message by id — bodies capped at 20k chars and cached on first read (`"cached": true`) | auto |
+| `mail_send` | Send email (optional sender identity) | soft-gated |
+| `mail_forward` / `mail_reply` | Forward / reply with Mail's native verbs, threading preserved | soft-gated |
+| `messages_read` | Read iMessage/SMS history from chat.db (tapbacks excluded) | auto |
+| `messages_chats` | List chats with `is_group`, participant count and up to 8 participants — resolves group vs individual before sending | auto |
 | `messages_sync` | Mirror chat.db history into the local index (`state_dir/index.db`) — incremental by ROWID watermark, seconds per delta | auto |
 | `messages_search` | Full-text search over ALL synced history; bounded snippets, newest first, `data_as_of` freshness marker | auto |
 | `messages_unread` | Per-chat unread counts, heaviest first — triage/digest input | auto |
 | `messages_attachments` | List attachment metadata (name/mime/bytes/date), optionally scoped to one chat; never content | auto |
-| `messages_chats` | List chats with `is_group`, participant count and up to 8 participants — resolves group vs individual before sending | auto |
-| `messages_read` | Read iMessage/SMS history from chat.db | auto |
-| `messages_send` | Send iMessage/SMS | soft-gated |
+| `messages_send` | Send iMessage/SMS (optional recipient allowlist) | soft-gated |
 | `contacts_search` | Search Contacts: name/org/email → id, emails, phones (read-only) | auto |
 | `calendar_list` | List calendar names | auto |
 | `calendar_read` | Events in a time range, paginated | auto |
 | `calendar_create` | Create an event (named calendar, location, notes) | soft-gated |
 | `calendar_update` | Modify an event by uid | soft-gated |
-| `calendar_delete` | Delete an event by uid (reversible in Calendar) | soft-gated |
-| `reminders_list_lists` / `reminders_read` | List reminder lists / read open reminders | auto |
+| `calendar_delete` | Delete an event by uid (recoverable in Calendar) | soft-gated |
+| `reminders_list_lists` / `reminders_read` | List reminder lists / read reminders | auto |
 | `reminders_create` / `reminders_complete` | Create / complete a reminder | soft-gated |
 | `notifications_post` | Post a local notification banner | auto |
 | `clipboard_get` / `clipboard_set` | Read / write the pasteboard | auto |
@@ -108,11 +110,13 @@ Full request/response examples: [docs/tools.md](docs/tools.md).
 - **Auto tier** — reads, searches, notifications, clipboard: execute
   immediately, always bounded (default page 20, hard max 100, `total` +
   `offset` for paging).
-- **Soft gate** — sends and calendar writes return
+- **Soft gate** — sends, calendar writes and reminder writes return
   `{"status": "requires_confirmation", "payload": …, "confirmation_token": …}`
-  instead of executing. The agent shows the payload to the user;
-  re-invoking with the token executes. Tokens are single-use and expire in
-  5 minutes. Gates are enforced in `personai-core::safety`, not in prompts.
+  instead of executing. The agent shows the payload to the user; re-invoking
+  with the token **and that same payload** executes. Tokens are 32 hex
+  characters, single-use, bound to the exact payload, and expire in 5
+  minutes — changing the payload after approval is refused. Gates are
+  enforced in `personai-core::safety`, not in prompts.
 
 Details and the hard-gate roadmap: [docs/safety.md](docs/safety.md).
 

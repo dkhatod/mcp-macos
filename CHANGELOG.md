@@ -5,6 +5,20 @@ versions are semver (0.x: breaking changes bump minor).
 
 ## [Unreleased]
 
+### Security
+- **Confirmation tokens are now bound to their payload.** A token minted
+  for `mail_send{to:"mom@example.com"}` used to authorize
+  `mail_send{to:"attacker@example.com"}`: the gate compared action, TTL and
+  unused flag but never the payload. A presented payload must now equal the
+  payload the user was shown; a mismatch returns an error
+  (`confirmation_token does not match this payload`) and executes nothing,
+  leaving the token unconsumed for the payload that was actually approved.
+  Fix lives in `personai-core::safety::SoftGate::check`
+  (`SafetyError::PayloadMismatch`), so every gated group inherits it.
+- **Confirmation tokens shrank from 256 to 32 hex characters** (128 bits) —
+  ~8 tokens of agent context per confirmation round trip instead of ~64.
+  Existing token stores keep working.
+
 ### Added — Messages integration (index + triage surface)
 - **`messages_sync`**: mirrors chat.db history into the shared
   `state_dir/index.db` via `personai-core::index`. Incremental by the

@@ -2,8 +2,20 @@
 
 Every tool returns a single JSON object as text content. List tools are
 paginated: `total` (matching items overall), `offset`, `limit` echo, and the
-item array. Safety tiers: **auto** executes immediately; **soft-gated**
-returns a confirmation payload first.
+item array. Page size defaults to 20 and is hard-capped at 100 — prefer
+small pages and iterate `offset`.
+
+Safety tiers: **auto** executes immediately; **soft-gated** returns a
+confirmation payload first. Soft-gated tools mint a single-use token that
+expires after 5 minutes and is **bound to the exact payload it was minted
+for**: re-invoking with the token but a different payload is refused
+(`confirmation_token does not match this payload`) and nothing executes.
+See [safety.md](safety.md) for the full gate contract.
+
+Tool groups (`mail`, `messages`, `calendar`, `contacts`, `reminders`,
+`notifications`, `clipboard`) can be trimmed at startup with
+`--tools mail,calendar`; `permissions_check` and `mail_config` are always
+available.
 
 ## Mail
 
@@ -37,6 +49,24 @@ Personal, Important…) are mailboxes *outside* the inbox — call this before
 ]}
 ```
 
+### mail_config — auto
+
+Read-only doctor for the active Mail scope policy. No arguments, no side
+effects.
+
+```json
+{"mode": "allowlist",
+ "folders": ["Google/INBOX", "Exchange/Apps"],
+ "default_from": "you@gmail.com",
+ "deny_set": ["Trash", "Spam", "Junk", "Drafts", "Outbox", "Scheduled", "All Mail"],
+ "state_dir": "/Users/you/.personai/state",
+ "state_files": ["job-apps.json"]}
+```
+
+`folders` is the **full** effective list of `Account/Mailbox` entries
+`mail_search` accepts — never truncated. `deny_set` lists the mailbox names
+excluded when no explicit allowlist is configured.
+
 ### mail_sync — auto
 
 Refresh the local mail index (`state_dir/index.db`) from Mail.app. One
@@ -45,18 +75,22 @@ incremental by default — only messages newer than the folder's watermark
 minus a 1 h buffer are fetched. `full: true` re-reads whole folders and
 replaces their cached rows (fixes moved/deleted drift).
 
-```json
-{"synced_per_folder": {"Exchange/Apps": {"scanned": 164, "new": 2,
-  "updated": 1, "mismatches": 0}},
- "data_as_of": "2026-08-24T12:00:00.000Z", "duration_ms": 4210}
-```
-
 | Param | Type | Notes |
 |---|---|---|
 | folders | string[]? | `["Account/Mailbox", …]` or `["*"]` = every scoped folder; default = every scoped folder |
 | account | string? | keep only that account's folders |
 | full | bool? | ignore watermarks, replace partitions wholesale |
-| scan_limit | u32? | per-mailbox scan depth, default 5000 |
+| scan_limit | u32? | per-mailbox scan depth, default 5000, max 25000 |
+
+```json
+{"synced_per_folder": {"Exchange/Apps": {"scanned": 164, "new": 2,
+  "updated": 1, "mismatches": 0, "error": "…"}},
+ "errors": {"Google/Notes": "…"},
+ "data_as_of": "2026-08-24T12:00:00.000Z", "duration_ms": 4210}
+```
+
+A folder that throws (for example the special Notes mailboxes) is reported
+under `errors` and skipped — the rest of the sweep continues.
 
 Run it once per session before index-mode searches; repeat syncs cost
 O(new mail), typically seconds.
@@ -66,31 +100,51 @@ O(new mail), typically seconds.
 Returns metadata **only** — never bodies. By default searches the **unified
 inbox of ALL accounts**; `account` narrows to one account's inbox, and
 `account` + `mailbox` targets a specific mailbox (Gmail labels live there,
-not in the inbox). Scan window: newest 1000 messages (`SCAN_MAX` in
-`src/mail.rs`).
+not in the inbox).
+
+All text terms (`query` + `any_of`) are OR-combined (max 8) and matched
+case-insensitively against subject or sender. **No terms at all = match-all
+census** — pair it with `group_by="sender"` to collapse a whole mailbox
+into one page of counts.
 
 | Param | Type | Notes |
 |---|---|---|
-| query | string | case-insensitive match against subject or sender |
+| query | string? | case-insensitive match against subject or sender; omit for a census |
+| any_of | string[]? | extra OR terms, combined with `query` (max 8 total) |
 | account | string? | restrict to one account (its inbox) |
 | mailbox | string? | target this named mailbox within `account` |
+| folders | string[]? | `["Account/Mailbox", …]` or `["*"]` for every scoped folder; takes precedence over account/mailbox |
 | since | ISO 8601 string? | only messages received after this instant |
-| folders | string[]? | `["Account/Mailbox", …]` targets, validated against the scope |
-| limit | u32? | page size, default 20, hard max 100 — prefer small pages |
+| until | ISO 8601 string? | only messages received before this instant (exclusive) |
+| limit | u32? | page size, default 20, hard max 100 |
 | offset | u32? | default 0 |
-| group_by | "sender"\|"subject"? | aggregate rows into `{groups:[{key,name,count,first,last,latest_id,sample_subjects,folders,distinct_subjects}]}` ordered by count; subject mode strips Re:/Fwd: chains. **distinct_subjects counts the real threads behind one sender — when it exceeds sample_subjects.length, drill down before reporting** |
-| include_snippets | bool? | default true; `false` skips body previews for much faster pages |
-| source | "live"\|"index"? | default `"live"` (Mail.app Apple Events, 25 s budget). `"index"` queries the local corpus cache from mail_sync instead — instant, no budget; the response carries `data_as_of` so you can judge staleness |
+| scan_limit | u32? | per-mailbox scan depth, newest first; default 5000, max 25000 |
+| group_by | "sender"\|"subject"? | aggregate rows into `{groups:[…]}` ordered by count; subject mode strips Re:/Fwd: chains |
+| include_snippets | bool? | **default false**; `true` adds a 140-char body preview per row (one extra Apple Event each) |
+| source | "live"\|"index"? | default `"live"` (Mail.app Apple Events, 25 s budget). `"index"` queries the local corpus cache from `mail_sync` instead — instant, no budget, carries `data_as_of` |
 
 ```json
-{"total": 3, "results": [
+{"total": 3, "offset": 0, "limit": 20,
+ "scanned_per_folder": {"Google/INBOX": 1000},
+ "results": [
   {"id": "30575", "subject": "…", "from": "…", "date": "2026-08-21T16:01:33Z",
-   "snippet": "first 140 chars"}
-]}
+   "folder": "Google/INBOX"}]}
 ```
 
-Grouped responses replace `results` with `groups` and add
-`total_groups`; follow up with `mail_read(latest_id)`.
+Grouped responses replace `results` with `groups` and add `total_groups`:
+
+| Group field | Meaning |
+|---|---|
+| `key` / `name` | sender address (or normalized subject) |
+| `count` | rows in the group |
+| `first` / `last` | oldest and newest date |
+| `latest_id` / `latest_ids` | newest message id(s) — up to 3; feed to `mail_read` |
+| `sample_subjects` | up to 4 distinct subjects — **capped**, so a big sender can hide more threads |
+| `distinct_subjects` | the real number of threads behind one sender; when it exceeds `sample_subjects.length`, drill down before reporting |
+| `folders` | folders the group spans |
+
+A partial page (25 s budget or `scan_limit`) sets `truncated: true`;
+`scanned_per_folder` shows how far each mailbox was read.
 
 Passing an EMAIL address as `account` returns
 `{"error":"unknown Mail account…","available_accounts":[…]}` instead of a
@@ -98,9 +152,12 @@ raw AppleEvent error — self-correct in one turn.
 
 ### mail_read — auto
 
-Read one full message by `id` from a search result. Pass the row's
-`folder` tag to target its mailbox directly; without it the inbox is
-tried first, then every mailbox. Bodies are capped at 20 000 chars.
+Read one full message by `id` from a search result.
+
+| Param | Type | Notes |
+|---|---|---|
+| id | string | message id from a search result |
+| folder | string? | the row's `folder` tag to target its mailbox directly; without it the inbox is tried first, then every mailbox |
 
 ```json
 {"id": "30575", "subject": "…", "from": "…",
@@ -108,11 +165,20 @@ tried first, then every mailbox. Bodies are capped at 20 000 chars.
  "body_truncated": false}
 ```
 
-Bodies are cached in `mail_bodies` on first read: a repeat read of the same
-message is served from disk and carries `"cached": true`. Cache size is
-pruned to ~200 MB (oldest evicted first).
+Bodies are capped at 20 000 chars (`body_truncated: true` when clipped) and
+cached in `mail_bodies` on first read: a repeat read of the same message is
+served from disk and carries `"cached": true`. Cache size is pruned to
+~200 MB (oldest evicted first).
 
 ### mail_send — soft-gated
+
+| Param | Type | Notes |
+|---|---|---|
+| to | string | recipient address |
+| subject | string | subject line |
+| body | string | plain-text body |
+| from | string? | sender identity: live account name or its primary email; omit for the configured default, else Mail's own default |
+| confirmation_token | string? | token from a previous `requires_confirmation` response |
 
 Call with `{to, subject, body}` and no token:
 
@@ -121,18 +187,42 @@ Call with `{to, subject, body}` and no token:
   "status": "requires_confirmation",
   "payload": {"to": "mom@example.com", "subject": "Hi", "body": "Hello!"},
   "confirmation_token": "9f2c…",
-  "note": "Show this payload to the user; re-invoke mail_send with confirmation_token to execute."
+  "note": "re-invoke with confirmation_token"
 }
 ```
 
-Re-invoke adding `"confirmation_token"` to execute:
+Re-invoke adding `"confirmation_token"` **and the same payload** to execute:
 
 ```json
 {"status": "sent", "to": "mom@example.com", "subject": "Hi"}
 ```
 
-Tokens are single-use and expire after 5 minutes; replaying a used token
-re-enters confirmation instead of sending again.
+Tokens are 32 hex characters, single-use, bound to the exact payload, and
+expire after 5 minutes. Replaying a used token re-enters confirmation
+instead of sending again; changing the payload is refused.
+
+### mail_forward — soft-gated
+
+Forward an existing message with Mail's native forward verb — sent from the
+account that owns the source message, threading headers preserved.
+
+| Param | Type | Notes |
+|---|---|---|
+| id | string | message id from a search result |
+| to | string | recipient address |
+| comment | string? | optional text placed above the forwarded content |
+| confirmation_token | string? | as above |
+
+### mail_reply — soft-gated
+
+Reply with Mail's native reply verb; recipients come from the original
+message, threading headers preserved.
+
+| Param | Type | Notes |
+|---|---|---|
+| id | string | message id from a search result |
+| body | string | plain-text reply body |
+| confirmation_token | string? | as above |
 
 ## Messages
 
@@ -149,25 +239,29 @@ Newest first.
 ```json
 {"total": 5, "messages": [
   {"from": "+15550001111", "direction": "in", "text": "Call me",
-   "date": "2026-08-19T12:00:00Z"}
-]}
+   "date": "2026-08-19T12:00:00Z"}]}
 ```
 
-`direction` is `in`/`out`; outgoing rows report `from: "me"`. Attachment-only
-messages have empty `text`.
+`direction` is `in`/`out`; outgoing rows report `from: "me"`.
+Attachment-only messages have empty `text`. Tapback/reaction stubs are
+excluded by default. Stored text cannot corrupt the response envelope —
+control characters are sanitized server-side.
 
-Tapback/reaction stubs are excluded by default. Stored text cannot corrupt
-the response envelope — control characters are sanitized server-side.
+### messages_chats — auto
 
-### messages_send — soft-gated
+List chats, most recent first. THE way to resolve "send to NAME" into a
+concrete handle before `messages_send`, and the way to tell a group from an
+individual.
 
-Same flow as `mail_send`: `{to, body}` → confirmation token → execute.
-`to` is a participant handle (phone number or email). Action name:
-`messages.send`.
+```json
+{"total": 12, "chats": [
+  {"identifier": "chat-9", "display_name": "Weekend Crew", "service": "iMessage",
+   "handle": "+15550001111", "message_count": 421,
+   "last_activity": "2026-08-24T01:00:00Z",
+   "is_group": true, "participants": ["+1555…", "+1425…"], "participant_count": 5}]}
+```
 
-Optional recipient allowlist: `state_dir/messages-send-allowlist.json`
-(JSON array of handles). When non-empty, recipients outside it are refused
-before the gate — see docs/safety.md.
+`participants` is capped at 8; `participant_count` is the real number.
 
 ### messages_sync — auto
 
@@ -211,6 +305,10 @@ follow up with `messages_read(chat=…)`.
 Per-chat unread counts (`is_from_me=0 AND is_read=0`), heaviest first.
 Real-time from chat.db; the input for digests.
 
+| Param | Type | Notes |
+|---|---|---|
+| limit | u32? | max chats, default 20, max 100 |
+
 ```json
 {"total": 2, "chats": [
   {"chat": "chat-9", "display_name": "Weekend Crew", "unread": 5,
@@ -222,11 +320,78 @@ Real-time from chat.db; the input for digests.
 Attachment METADATA only (name/mime/bytes/date), optionally scoped to one
 chat. Content stays on disk.
 
+| Param | Type | Notes |
+|---|---|---|
+| chat | string? | scope to one chat identifier/handle |
+| limit / offset | u32? | default 20 / 0, max 100 |
+
 ```json
 {"total": 1, "attachments": [
   {"name": "offer.pdf", "mime": "application/pdf",
    "bytes": 182044, "date": "2026-08-01T12:00:00Z", "chat": "a@x"}]}
 ```
+
+### messages_send — soft-gated
+
+Same flow as `mail_send`: `{to, body}` → confirmation token → execute.
+`to` is a participant handle (phone number or email). Action name:
+`messages.send`. The send walks every enabled service until the handle
+resolves and reports which service sent.
+
+Optional recipient allowlist: `state_dir/messages-send-allowlist.json`
+(JSON array of handles). When non-empty, recipients outside it are refused
+before the gate — see [safety.md](safety.md).
+
+## Contacts
+
+### contacts_search — auto
+
+Search macOS Contacts (**read-only**): case-insensitive substring over name,
+organization, and email addresses; an empty query lists the directory. Use
+it to resolve "email Mom" / "text Sam" into concrete addresses and handles.
+
+| Param | Type | Notes |
+|---|---|---|
+| query | string? | substring; empty = directory census |
+| limit / offset | u32? | default 20 / 0, max 100 |
+
+```json
+{"total": 2, "contacts": [
+  {"id": "A1B2", "name": "Ada Lovelace", "organization": "Analytical Engine",
+   "emails": ["ada@example.com"], "phones": ["+15550001111"]}]}
+```
+
+## Reminders
+
+### reminders_list_lists — auto
+
+```json
+{"lists": ["Reminders", "Work"]}
+```
+
+### reminders_read — auto
+
+| Param | Type | Notes |
+|---|---|---|
+| list | string? | filter to one list name |
+| include_completed | bool? | default false |
+| limit / offset | u32? | default 20 / 0, max 100 |
+
+```json
+{"total": 3, "reminders": [
+  {"id": "x-apple-reminder://…", "name": "Submit forms", "due": "2026-08-26T09:00:00Z",
+   "body": "", "priority": 0, "completed": false}]}
+```
+
+### reminders_create — soft-gated
+
+`{name, list?, due?, notes?}` → confirmation → `{"status": "created",
+"name": "…"}`. Action: `reminders.create`.
+
+### reminders_complete — soft-gated
+
+`{id}` → confirmation → `{"status": "completed", "id": "…"}`.
+Action: `reminders.complete`.
 
 ## Calendar
 
@@ -248,20 +413,26 @@ chat. Content stays on disk.
 {"total": 2, "events": [
   {"id": "E1A2…", "title": "Acme phone screen",
    "start": "2026-08-21T14:00:00Z", "end": "2026-08-21T14:30:00Z",
-   "calendar": "Home"}
-]}
+   "calendar": "Home"}]}
 ```
 
 ### calendar_create — soft-gated
 
-`{title, start, end}` → confirmation → `{"status": "created", "id": "…"}`.
-Created on the first calendar. Action: `calendar.create`.
+`{title, start, end, calendar?, location?, notes?}` → confirmation →
+`{"status": "created", "id": "…", "calendar": "…"}`. `calendar` defaults
+to the first calendar and the response reports which one was used.
+Action: `calendar.create`.
 
 ### calendar_update — soft-gated
 
-`{id, title?, start?, end?}` → confirmation →
+`{id, title?, start?, end?, location?, notes?}` → confirmation →
 `{"status": "updated", "id": "…"}`. Only provided fields change.
 Action: `calendar.update`.
+
+### calendar_delete — soft-gated
+
+`{id}` → confirmation → `{"status": "deleted", "id": "…"}`. Marks the
+event deleted — recoverable in Calendar's UI. Action: `calendar.delete`.
 
 ## Notifications
 
@@ -296,8 +467,7 @@ read-only scripts.
 {"ok": true, "permissions": [
   {"app": "Mail", "ok": true},
   {"app": "Calendar", "ok": true},
-  {"app": "Messages", "ok": true}
-]}
+  {"app": "Messages", "ok": true}]}
 ```
 
 On denial the entry carries `fix` with exact System Settings guidance:
@@ -316,4 +486,5 @@ structured output:
 ```json
 {"error": "osascript timed out after 30s"}
 {"error": "permission denied: …", "fix": "System Settings > Privacy & Security > …"}
+{"error": "gate error: confirmation_token does not match this payload: a token authorizes exactly one action and one payload — re-invoke without confirmation_token to request a fresh confirmation"}
 ```

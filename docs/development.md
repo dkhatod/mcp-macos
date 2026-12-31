@@ -27,11 +27,15 @@ MCP client ──stdio──► MacosServer (rmcp #[tool_router])
                         ├─ MailToolset<Transport>          src/mail.rs
                         ├─ MessagesToolset<Transport>      src/messages.rs
                         ├─ CalendarToolset<Transport>      src/calendar.rs
+                        ├─ ContactsToolset<Transport>      src/contacts.rs
+                        ├─ RemindersToolset<Transport>     src/reminders.rs
                         ├─ NotificationsToolset<Transport> src/notifications.rs
                         └─ ClipboardToolset                src/clipboard.rs
                               │
                               ▼
                  personai_core::macos::{JxaTransport, MockTransport}
+                 personai_core::index::IndexHandle   (src/mail_index.rs, src/messages_index.rs)
+                 src/policy.rs                       (folder scope: allowlist + deny-set)
 ```
 
 - **Toolsets own behavior**, transports own execution. Every toolset is

@@ -11,9 +11,10 @@ see [tools.md](tools.md); for contribution mechanics see
    not MCP overhead. Every tool returns one bounded JSON object: metadata
    first, page default 20 / hard max 100, `total` + `offset` for paging.
    Search results never contain bodies; `mail_read` fetches one message.
-2. **Safety is code, not prompts.** Sends and calendar writes physically
-   cannot execute without a single-use confirmation token minted by the
-   server (`personai-core::safety`). Agent instructions can't bypass this.
+2. **Safety is code, not prompts.** Sends, calendar writes and reminder
+   writes physically cannot execute without a single-use confirmation token
+   minted by the server and **bound to the exact payload the user was
+   shown** (`personai-core::safety`). Agent instructions can't bypass this.
 3. **Boring, testable units.** Each Apple app is one self-contained
    toolset module behind a transport trait. Tests run on Linux against a
    mock transport; real-app tests are read-only and skip when the host
@@ -35,6 +36,8 @@ see [tools.md](tools.md); for contribution mechanics see
    ├── MailToolset         src/mail.rs          JXA + Mail.app
    ├── MessagesToolset     src/messages.rs      sqlite3 (chat.db) + JXA send
    ├── CalendarToolset     src/calendar.rs      JXA + Calendar.app
+   ├── ContactsToolset     src/contacts.rs      JXA + Contacts.app
+   ├── RemindersToolset    src/reminders.rs     JXA + Reminders.app
    ├── NotificationsToolset src/notifications.rs StandardAdditions
    ├── ClipboardToolset    src/clipboard.rs     pbcopy/pbpaste subprocesses
    └── SoftGate (per gated group)               personai-core::safety
@@ -140,8 +143,9 @@ denial too (`is_tcc_denial`). Denials carry actionable `fix` guidance
 
 ## 5. Safety model
 
-Soft-gated tools: `mail_send`, `messages_send`, `calendar_create`,
-`calendar_update`.
+Soft-gated tools: `mail_send`, `mail_forward`, `mail_reply`,
+`messages_send`, `calendar_create`, `calendar_update`, `calendar_delete`,
+`reminders_create`, `reminders_complete`.
 
 ```
  agent                    server                        disk
@@ -151,13 +155,17 @@ Soft-gated tools: `mail_send`, `messages_send`, `calendar_create`,
    │◄─ {status:"requires_…",│   (atomic tmp+rename)       │
    │    payload, token}     │                             │
    │  (user approves)       │                             │
-   ├─ …with token ─────────►│ verify match+TTL+unused     │
+   ├─ …with token ─────────►│ verify action+payload+TTL   │
+   │    AND same payload    │   +unused                   │
    │                        │── consume, persist ────────►│
    │◄─ {status:"sent"}      │── run send script           │
 ```
 
-- Tokens are random hex, single-use, 5-minute TTL; replaying a consumed
-  token re-enters confirmation rather than resending.
+- Tokens are 32 hex characters (128 bits), single-use, 5-minute TTL;
+  replaying a consumed token re-enters confirmation rather than resending.
+- A token is bound to ONE action and ONE payload. Re-invoking with a valid
+  token but a changed payload returns an error and executes nothing; the
+  token stays unconsumed, so the approved payload can still run.
 - Each gated group owns its store file (`tokens.<group>.json`) under the
   state dir — single-use holds per action-name scope without sharing state.
 - Hard-gate (irreversible actions) exists in core (`personai-core confirm
@@ -242,3 +250,5 @@ Full policy: [safety.md](safety.md). Risk tiers per tool: [SECURITY.md](../SECUR
 | 5 | stdio-only v1 | local threat model, zero auth surface | SSE/HTTP (deferred with security prerequisites) |
 | 6 | Read-only CI integration tests | CI runners can't approve TCC prompts; tests skip gracefully | headless automation grant hacks |
 | 7 | Metadata-only search | context discipline + privacy (bodies on explicit read) | full-text search returning bodies |
+| 8 | Tokens bound to the exact payload | an approval is for what the user saw, not for an action name; a swap is refused, never executed | action-only tokens (one token could retarget a recipient) |
+| 9 | 32-hex-char tokens | ~8 tokens of agent context per confirmation round trip; 128 bits never collides | 256-char tokens (64 tokens of context to say "yes") |

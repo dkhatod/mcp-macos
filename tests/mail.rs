@@ -183,6 +183,47 @@ async fn send_with_token_executes_once() {
     );
 }
 
+/// A token is bound to the payload the user was shown: re-invoking the
+/// same tool with the same token but a different recipient must be refused
+/// and must never reach the transport.
+#[tokio::test]
+async fn send_token_cannot_change_payload() {
+    let mut f = fixture(&[r#"{"ok":true,"value":{"status":"sent"}}"#]);
+    let first =
+        f.ts.send("mom@example.com", "Hi", "Hello!", None, None)
+            .await
+            .unwrap();
+    let token: String =
+        serde_json::from_str::<serde_json::Value>(&first).unwrap()["confirmation_token"]
+            .as_str()
+            .unwrap()
+            .into();
+
+    let err =
+        f.ts.send("attacker@example.com", "Hi", "Hello!", None, Some(&token))
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match this payload"),
+        "{err}"
+    );
+    assert_eq!(
+        f.ts.transport.calls().len(),
+        0,
+        "a payload swap must never send"
+    );
+
+    // The refusal leaves the token unconsumed: the approved payload still
+    // executes, exactly once.
+    let ok =
+        f.ts.send("mom@example.com", "Hi", "Hello!", None, Some(&token))
+            .await
+            .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&ok).unwrap();
+    assert_eq!(v["status"], "sent");
+    assert_eq!(f.ts.transport.calls().len(), 1);
+}
+
 /// Real Mail round trip — strictly read-only. Skips on hosts without a
 /// Mail automation grant (CI runners cannot approve the TCC prompt).
 #[cfg(target_os = "macos")]
