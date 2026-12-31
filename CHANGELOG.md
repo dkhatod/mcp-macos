@@ -5,6 +5,8 @@ versions are semver (0.x: breaking changes bump minor).
 
 ## [Unreleased]
 
+## [0.1.10] — 2026-08-31
+
 ### Security
 - **Confirmation tokens are now bound to their payload.** A token minted
   for `mail_send{to:"mom@example.com"}` used to authorize
@@ -42,8 +44,6 @@ versions are semver (0.x: breaking changes bump minor).
 ### Changed
 - `messages_read` excludes tapback/reaction stubs by default
   (`associated_message_type = 0`) so conversations read as content.
-
-## [0.1.10] — 2026-08-24
 
 ### Fixed
 - **Messages: every live read returned silently empty (`total:0`).**
