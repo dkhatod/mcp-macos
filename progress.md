@@ -3,6 +3,30 @@
 Newest entry on top. Read top-to-bottom to reconstruct state; prepend after
 each session. `feature_list.json` is the authoritative feature/status map.
 
+## 2026-12-31 — Grant-scoped permissions: research + plan + spike
+
+**State:** planning only; no source changed. `./init.sh` untouched.
+
+**Evidence (three research agents + live probes, all recorded in
+docs/research/2026-12-31-tcc-grant-scoping.md):** Terminal holds
+`kTCCServiceSystemPolicyAllFiles` (auth_value 2); TCC attaches grants to the
+responsible process, so a shell child inherits Terminal FDA while
+`open -a` / LaunchAgent launches of a signed .app get their own identity;
+self-signed cert keeps the designated requirement stable across rebuilds
+(ad-hoc cdhash does not); the only zero-FDA route to chat.db is an App
+Sandboxed app with a user-selected folder grant on ~/Library/Messages
+(iMCP's pattern). Messages' JXA dictionary exposes chats/participants but no
+message text; Shortcuts, Spotlight and IMCore XPC are all closed.
+
+**Written:** docs/superpowers/plans/2026-12-31-grant-scoped-architecture.md
+(Tasks 0–6: spike → mirror path indirection → custodian → launchd daemon +
+stdio proxy → packaging/signing → docs → acceptance), plus a runnable spike
+at apps/custodian (Swift, sandbox entitlements, powersbox bookmark,
+sqlite3 .backup → ~/.personai/state/chat/mirror.db).
+
+**Next:** human runs `open -a apps/custodian/build/Custodian.app --args --choose`
+then `--snapshot`; result decides Task 2's shape (powerbox vs custodian-holds-FDA).
+
 ## 2026-08-31 — Run 6: security gap + docs truthfulness pass
 
 **State:** Security fix landed in `personai-core`, docs re-aligned with the
