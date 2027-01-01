@@ -9,16 +9,28 @@ model, per-tool risk, and how to report vulnerabilities.
 - The server runs **locally with your user privileges**. It can read
   anything your user can read (subject to macOS TCC grants) and write what
   your user can write.
-- **Reads execute without confirmation**; they are bounded (paginated,
-  metadata-first) but not permission-gated.
+- **Reads execute without confirmation by default**; they are bounded
+  (paginated, metadata-first). An opt-in **read escalation gate**
+  (`read_gate.<group>` = `auto` | `ask` | `strict`) can require an
+  out-of-band human approval for reads outside `read-allowlist.txt`; the
+  approver contract is file-based (`<state_dir>/approvals/`), non-blocking,
+  one-shot and payload-bound. Default is `auto` = no behaviour change.
 - **Writes and sends are gated**: they return a confirmation payload plus a
   single-use token instead of acting. Execution requires re-invocation with
   that token **and the exact same payload**, and the token expires in 5
   minutes. A token is never a capability to change the recipient, body, or
   event after approval — a mismatched payload is refused before anything
   runs. See [docs/safety.md](docs/safety.md).
-- There is **no telemetry and no outbound network access**. The binary
-  speaks stdio JSON-RPC only — no listening sockets.
+- There is **no telemetry and no outbound network access**. The default
+  transport is stdio. The opt-in daemon path (`mcp-macos --daemon`) adds one
+  local surface: a unix socket at `<state_dir>/mcp-macos.sock`, `0600` in a
+  `0700` dir, same-uid peers only — no TCP port, no HTTP.
+- **Grant model.** TCC grants attach to the responsible process. Grant-scoped
+  setup: terminal-side `mcp-macos --daemon` holds no grants, `mcp-macosd`
+  holds Automation, the sandboxed `Custodian.app` holds one user-picked
+  folder grant instead of Full Disk Access, and the Messages mirror it writes
+  (`<state_dir>/chat/mirror.db`, `0600`) is the data boundary the server
+  reads. Revocation and limits: [docs/safety.md](docs/safety.md).
 
 ## Per-tool risk tiers
 
@@ -53,7 +65,19 @@ and the tool/parameter affected. We aim to acknowledge within 7 days.
   is deliberate: the gate is a consent mechanism (the agent must show the
   payload and the user must approve), not a secrecy mechanism, and any local
   process able to guess a token could read the store file instead.
-- `messages_read` reads chat.db directly and requires Full Disk Access for
-  the host process — that grant covers more than this server.
-- AppleScript/JXA execution inherits TCC grants of the parent process
-  (terminal or MCP client host). Revoking those grants revokes the server's.
+- Without the custodian, `messages_read` reads `chat.db` directly and needs
+  Full Disk Access for whatever process runs the server — that grant covers
+  more than this server. With the custodian it needs no FDA at all.
+- AppleScript/JXA execution inherits TCC grants of the responsible process.
+  Run the server from the daemon bundle so the grant belongs to
+  `mcp-macosd`, not to your terminal.
+- The custodian's mirror is a copy of the message data its allowlist permits
+  (`<state_dir>/chat/mirror.db`, 1:1 with `chat.db` when no allowlist is
+  set; the hand-held allowlist shrank it to 278 MB of 680 MB). Protect the
+  state dir like a credential file; `uninstall.sh --purge` removes it.
+- A per-call approval prompt is enforced by this server's code, not by macOS:
+  it stops an agent from *getting* data without a human answer, but any
+  process on your user account can draw a look-alike dialog. With
+  Accessibility granted to your terminal an agent could also click real
+  buttons — keep `kTCCServiceAccessibility` off the terminal and the
+  MCP client host.

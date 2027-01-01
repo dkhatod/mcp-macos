@@ -251,6 +251,47 @@ Steps:
 - [ ] Kill the daemon: client gets one actionable error, no crash.
 - [ ] `./init.sh` green on the final commit.
 
+
+### Task 7 — Escalation gate: allow / ask / deny with a human-facing channel
+
+**Goal:** reads are auto today and the SoftGate shows the payload *through the
+agent*. Give the user a decision table for reads too, and a human-facing
+surface that the agent's narration never touches.
+
+**Tiers (per group, config-driven, `state_dir/mcp-macos.json`):**
+
+| Tier | When | Behaviour |
+|---|---|---|
+| auto | inside the existing allow scope (mail folders, messages send allowlist, chat allowlist) | execute as today |
+| ask | outside scope and not denied | the approver shows the exact call + bounded preview; Allow once / Always allow <scope> / Deny; timeout = deny |
+| deny | in `deny_set` | refuse with a `fix` string; never prompt |
+
+**Files:**
+- `src/approvals.rs` — pure decision engine (`decide(scope, request) ->
+  Auto | Ask{approval_id} | Deny`), persistent rules file
+  `state_dir/approvals.json` (`{scope, verdict, created_at, expires?}`),
+  single-use payload-bound approval tokens reusing `SoftGate` semantics.
+- `src/approver.rs` — trait `Approver` with two impls: `FileApprover` (tests /
+  headless) and `CustodianApprover` (unix socket to the Custodian app).
+- `apps/custodian/` — gains the prompt: UNUserNotificationCenter category with
+  action buttons, falling back to an NSPanel when notifications are denied;
+  plus a pause toggle in the menu bar.
+- `docs/safety.md` — the tier table + the honest limits below.
+
+**Non-blocking rule:** the server must **not** hold `ServerState`'s mutex
+across a human prompt. An escalated call returns
+`{"status":"requires_approval","approval_id":…,"payload":…}` and the agent
+re-invokes with `approval_id`; the answer comes from the approver.
+
+**Honest limits (write these down, do not oversell):**
+1. A per-call dialog is enforced by *our code*, not by macOS. A fork of the
+   server ignores it. Only the folder grant and TCC rows are OS-enforced.
+2. A dialog cannot be made unforgeable against the agent: any process can draw
+   a look-alike, and with Accessibility granted the agent can click the real
+   button. **Terminal currently holds `kTCCServiceAccessibility` (observed)** —
+   revoke it alongside FDA.
+3. The durable variant of "Always allow" is an allowlist edit; expose it as a
+   file the user can read, grep and delete.
 ## Risk register
 
 | Risk | Likelihood | Guard |

@@ -3,6 +3,26 @@
 Newest entry on top. Read top-to-bottom to reconstruct state; prepend after
 each session. `feature_list.json` is the authoritative feature/status map.
 
+## 2026-12-31 — Grant-scoped permissions shipped (Tasks 1–3, Task 7 core) + docs
+
+**Landed:** `86542cf` configurable Messages source with mirror provenance;
+`4fdf5dd` custodian productionised (LaunchAgent WatchPaths+StartInterval,
+chat allowlist pruning, `--status`, install/uninstall); `a2bcd46`
+`mcp-macosd` daemon + `mcp-macos --daemon` unix-socket proxy; `0edfe22` /
+`a5f0406` opt-in read escalation gate for Messages + approver contract docs.
+
+**Verification:** `./init.sh` ALL GREEN (new `tests/approvals.rs` 18,
+`tests/daemon.rs` 7). Live: custodian snapshot 400,835 rows under launchd,
+mirror read from a no-FDA launchd child; daemon served through launchd's
+activated socket and the proxy returned an identical `tools/list`.
+
+**Still open:** Mail-side read-gate wiring (seam only — Messages is gated);
+Custodian native approver UI (agent in progress); D9 `mail_sync` benchmark
+table (`live-acceptance-018`) still never measured. Human steps: install the
+daemon (`packaging/install-daemon.sh`), point the client at `mcp-macos
+--daemon`, revoke Terminal FDA + Automation + Accessibility, optionally set
+`{"read_gate":{"messages":"ask"}}`.
+
 ## 2026-12-31 — Task 0 spike PASSED: zero-FDA Messages mirror works
 
 **Observed:** `apps/custodian` (ad-hoc signed, App Sandboxed, powerbox folder

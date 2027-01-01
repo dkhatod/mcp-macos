@@ -1,6 +1,6 @@
 {
   "project": "mcp-macos",
-  "updated": "2026-08-25",
+  "updated": "2026-12-31",
   "features": [
     {
       "id": "scaffold",
@@ -97,6 +97,36 @@
       "name": "Optional recipient allowlist (state_dir/messages-send-allowlist.json) enforced pre-gate",
       "status": "done",
       "evidence": "tests/messages_allowlist.rs(3): blocks unlisted, accepts formatted phone, missing file = open"
+    },
+    {
+      "id": "messages-source",
+      "name": "Configurable Messages SQLite source (--messages-chat-db / MCP_MACOS_CHAT_DB / messages.chat_db) with source + data_as_of provenance",
+      "status": "done",
+      "evidence": "commit 86542cf; tests/messages.rs (+25) tests/messages_index.rs mirror sync/provenance; live: mirror read with no FDA"
+    },
+    {
+      "id": "custodian-grant",
+      "name": "Custodian.app: sandboxed powerbox folder grant on ~/Library/Messages -> ~/.personai/state/chat/mirror.db (no FDA anywhere)",
+      "status": "done",
+      "evidence": "commits 47de28d/4fdf5dd; observed: launchd snapshot 400,835 rows; mirror 0600 read by a no-FDA launchd child; allowlist pruning 680MB->278MB; WatchPaths + StartInterval LaunchAgent"
+    },
+    {
+      "id": "daemon-transport",
+      "name": "Grant-scoped mcp-macosd launchd daemon + mcp-macos --daemon stdio proxy over a 0600 peer-uid unix socket",
+      "status": "done",
+      "evidence": "commit a2bcd46; tests/daemon.rs (7); live: launch_activate_socket served as uid 501, proxy round trip identical tools/list (28092 B); decisions 10/11 in docs/architecture.md"
+    },
+    {
+      "id": "read-escalation-gate",
+      "name": "Opt-in allow/ask/deny read gate (Messages): one-shot payload-bound approval id, file approver, read-allowlist.txt + read-audit.jsonl",
+      "status": "done",
+      "evidence": "commits 0edfe22/a5f0406; tests/approvals.rs (18); default auto = byte-for-byte today; contract in docs/safety.md"
+    },
+    {
+      "id": "custodian-approver-ui",
+      "name": "Custodian.app native approval prompt (notification/panel -> answer file)",
+      "status": "todo",
+      "evidence": "agent custodian-approver-ui in progress"
     },
     {
       "id": "live-acceptance-messages",

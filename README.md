@@ -8,6 +8,10 @@ macOS.
 One Rust binary. One config line. Every tool returns bounded, paginated JSON
 designed for small local-model context windows.
 
+Permissions are **grant-scoped** by default design: the terminal your MCP
+client runs in needs no Full Disk Access and no Automation grant. See
+[Permissions](#permissions-without-full-disk-access).
+
 ```
 $ cargo install mcp-macos        # or download a release binary
 ```
@@ -16,9 +20,15 @@ $ cargo install mcp-macos        # or download a release binary
 
 1. **Install** the binary (`cargo install mcp-macos`, or grab a prebuilt
    `aarch64-apple-darwin` tarball from Releases).
-2. **Grant permissions** (first run only): add the server to your MCP client,
-   call `permissions_check`, and approve the Automation prompts. See
-   [docs/safety.md](docs/safety.md#permissions).
+2. **Grant permissions** (first run only) — you choose the level:
+   - **Simple:** run `mcp-macos` in-process as a terminal child, call
+     `permissions_check`, approve the Automation prompts. The terminal is the
+     grant holder.
+   - **Grant-scoped (recommended):** `bash packaging/install-daemon.sh` gives
+     the server its own launchd identity, and (for Messages without Full Disk
+     Access) `bash apps/custodian/install.sh` proves a user-picked folder
+     grant on `~/Library/Messages`. See
+     [Permissions](#permissions-without-full-disk-access).
 3. **Wire it into your MCP client.** An installed binary does nothing until
    your client's config registers it — the server only mounts at session
    start. Give it a distinctive name: if another server already uses a
@@ -105,11 +115,39 @@ $ cargo install mcp-macos        # or download a release binary
 
 Full request/response examples: [docs/tools.md](docs/tools.md).
 
+## Permissions without Full Disk Access
+
+macOS attaches a privacy grant to the *responsible process*, not to a binary:
+a program launched as a child of your terminal inherits the terminal's grants.
+mcp-macos therefore splits the work across processes that each hold at most
+one grant:
+
+| Process | Started by | Grants it may hold |
+|---|---|---|
+| `mcp-macos --daemon` | your MCP client (terminal) | **none** — it only forwards JSON-RPC over a `0600` unix socket |
+| `mcp-macosd.app` | launchd (`packaging/install-daemon.sh`) | Automation (Mail/Calendar/Messages/…) |
+| `Custodian.app` | launchd (`apps/custodian/install.sh`) | **one user-picked folder** (`~/Library/Messages`) via the system file picker — no Full Disk Access |
+
+Messages tools read a SQLite **mirror** that the custodian keeps current at
+`~/.personai/state/chat/mirror.db` (`messages.chat_db`, `--messages-chat-db`,
+or `MCP_MACOS_CHAT_DB`); every mirror-sourced response carries
+`"source":"mirror"` and `data_as_of`. The custodian can prune the mirror to
+named chats with `~/.personai/state/chat/allow.json`.
+
+Details, revocation and the honest limits: [docs/safety.md](docs/safety.md).
+
 ## Safety model
 
 - **Auto tier** — reads, searches, notifications, clipboard: execute
   immediately, always bounded (default page 20, hard max 100, `total` +
   `offset` for paging).
+- **Read escalation gate (opt-in)** — per group in
+  `state_dir/mcp-macos.json`, `{"read_gate":{"messages":"ask"}}` makes reads
+  outside `read-allowlist.txt` ask a human out-of-band (approver files under
+  `state_dir/approvals/`, answerable via `mcp-macos --answer <id>
+  allow_once|always_allow|deny`, or from the Custodian app). "Always allow"
+  appends one line to the readable allowlist; `read-audit.jsonl` records
+  every decision. Default is off.
 - **Soft gate** — sends, calendar writes and reminder writes return
   `{"status": "requires_confirmation", "payload": …, "confirmation_token": …}`
   instead of executing. The agent shows the payload to the user; re-invoking
@@ -138,9 +176,12 @@ Groups: `mail`, `messages`, `calendar`, `contacts`, `reminders`,
 - macOS (any Apple Silicon or Intel Mac; binaries built for aarch64, x86_64
   via `cargo build --release`).
 - **Automation permission** for Mail and Calendar (the `permissions_check`
-  doctor walks you through it).
-- **Full Disk Access** for the process running the server, for
-  `messages_read` (it reads `~/Library/Messages/chat.db` via `sqlite3`).
+  doctor walks you through it) — attach it to `mcp-macosd` with the daemon
+  install, or to your terminal in the simple in-process setup.
+- **Messages without Full Disk Access:** install the custodian
+  (`apps/custodian/install.sh`), pick `~/Library/Messages` once, and point
+  the server at the mirror (`{"messages":{"chat_db":"~/.personai/state/chat/mirror.db"}}`).
+  Nothing else in this server needs FDA.
 - **Troubleshooting** — `messages_read` parse errors ("trailing
   characters"): re-run with `MCP_MACOS_DEBUG_RAW=1` and share the captured
   HEAD/TAIL stderr dump.
