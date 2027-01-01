@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use crate::approvals::ReadGateConfig;
+
 /// Mailboxes excluded from the default (no-allowlist) scope. Matching is
 /// segment equality — see [`deny_matches`]. Irrelevant when an explicit
 /// allowlist is configured.
@@ -60,6 +62,9 @@ pub struct ServerConfig {
     /// (e.g. the custodian mirror). Precedence: `--messages-chat-db` >
     /// `MCP_MACOS_CHAT_DB` > this key > the live chat.db default.
     pub messages_chat_db: Option<String>,
+    /// `read_gate` / `read_deny` — per-group read escalation mode and
+    /// explicit deny scopes (see `crate::approvals`). Default = auto.
+    pub read_gate: crate::approvals::ReadGateConfig,
 }
 
 /// Startup mail policy: explicit folder allowlist (if any) and the
@@ -200,6 +205,9 @@ fn apply_file(
                             .push(format!("config: unknown entry 'messages.{other}' ignored")),
                     }
                 }
+            }
+            "read_gate" | "read_deny" => {
+                ReadGateConfig::apply_config_entry(key, val, &mut server.read_gate, warnings)
             }
             other => warnings.push(format!("config: unknown entry '{other}' ignored")),
         }

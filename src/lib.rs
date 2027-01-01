@@ -19,6 +19,8 @@ use rmcp::tool_router;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+pub mod approvals;
+pub mod approver;
 pub mod calendar;
 pub mod index_schema;
 
@@ -169,6 +171,10 @@ pub struct MacosServer {
     enabled: EnabledTools,
     scope: policy::EffectiveScope,
     policy: Arc<policy::MailPolicy>,
+    /// Allow / ask / deny escalation gate for Messages reads. Locked only
+    /// for the brief gate check — never held across tool work or a human
+    /// prompt (escalations return immediately).
+    read_gate: Arc<Mutex<approvals::ReadGate>>,
     inner: Arc<ServerState>,
 }
 
@@ -253,11 +259,13 @@ impl MacosServer {
             notifications: Mutex::new(NotificationsToolset::new(JxaTransport)),
             clipboard: Mutex::new(ClipboardToolset::new()),
         };
+        let read_gate = Arc::new(Mutex::new(approvals::ReadGate::messages(&state_dir)));
         Self {
             state_dir,
             enabled,
             policy: Arc::new(policy),
             scope,
+            read_gate,
             inner: Arc::new(state),
         }
     }
@@ -786,9 +794,21 @@ impl MacosServer {
         description = "Read recent iMessage/SMS history, newest first. Returns {total, offset, limit, messages:[{from, direction, text, date}], source}. chat optionally filters by chat id, display name, or participant handle. source is \"live\" (default ~/Library/Messages/chat.db) or \"mirror\" (a configured snapshot; mirror responses also carry data_as_of, the RFC3339 snapshot time — say so when reporting, never present mirror data as live).",
         annotations(read_only_hint = true)
     )]
-    async fn messages_read(&self, Parameters(p): Parameters<MessagesReadParams>) -> String {
+    pub async fn messages_read(&self, Parameters(p): Parameters<MessagesReadParams>) -> String {
         if !self.enabled.messages {
             return Self::disabled("messages");
+        }
+        let payload = serde_json::json!({
+            "chat": p.chat,
+            "limit": p.limit,
+            "offset": p.offset,
+        });
+        let scope = approvals::messages_scope("read", p.chat.as_deref());
+        if let Some(resp) = self
+            .read_gate_check("messages_read", &scope, &payload, p.approval_id.as_deref())
+            .await
+        {
+            return resp;
         }
         let mut st = self.inner.messages.lock().await;
         json_result(st.read(p.chat, p.limit, p.offset.unwrap_or(0)).await)
@@ -828,6 +848,24 @@ impl MacosServer {
         if query.is_empty() {
             return serde_json::json!({"error": "query must not be blank"}).to_string();
         }
+        let payload = serde_json::json!({
+            "query": p.query,
+            "chat": p.chat,
+            "limit": p.limit,
+            "offset": p.offset,
+        });
+        let scope = approvals::messages_scope("search", p.chat.as_deref());
+        if let Some(resp) = self
+            .read_gate_check(
+                "messages_search",
+                &scope,
+                &payload,
+                p.approval_id.as_deref(),
+            )
+            .await
+        {
+            return resp;
+        }
         let db = self.state_dir.join("index.db");
         if !db.exists() {
             return serde_json::json!({
@@ -861,6 +899,19 @@ impl MacosServer {
         if !self.enabled.messages {
             return Self::disabled("messages");
         }
+        let payload = serde_json::json!({ "limit": p.limit });
+        let scope = approvals::messages_scope("unread", None);
+        if let Some(resp) = self
+            .read_gate_check(
+                "messages_unread",
+                &scope,
+                &payload,
+                p.approval_id.as_deref(),
+            )
+            .await
+        {
+            return resp;
+        }
         let mut st = self.inner.messages.lock().await;
         json_result(st.unread(p.limit).await)
     }
@@ -876,6 +927,23 @@ impl MacosServer {
         if !self.enabled.messages {
             return Self::disabled("messages");
         }
+        let payload = serde_json::json!({
+            "chat": p.chat,
+            "limit": p.limit,
+            "offset": p.offset,
+        });
+        let scope = approvals::messages_scope("attachments", p.chat.as_deref());
+        if let Some(resp) = self
+            .read_gate_check(
+                "messages_attachments",
+                &scope,
+                &payload,
+                p.approval_id.as_deref(),
+            )
+            .await
+        {
+            return resp;
+        }
         let mut st = self.inner.messages.lock().await;
         json_result(
             st.attachments(p.chat.clone(), p.limit, p.offset.unwrap_or(0))
@@ -887,9 +955,20 @@ impl MacosServer {
         description = "List iMessage/SMS chats: identifier, display name, service, a sample participant handle, message count, and last activity — most recent first. THE way to resolve 'send to NAME' into a concrete handle before messages_send.",
         annotations(read_only_hint = true)
     )]
-    async fn messages_chats(&self, Parameters(p): Parameters<MessagesReadParams>) -> String {
+    pub async fn messages_chats(&self, Parameters(p): Parameters<MessagesReadParams>) -> String {
         if !self.enabled.messages {
             return Self::disabled("messages");
+        }
+        let payload = serde_json::json!({
+            "limit": p.limit,
+            "offset": p.offset,
+        });
+        let scope = approvals::messages_scope("chats", None);
+        if let Some(resp) = self
+            .read_gate_check("messages_chats", &scope, &payload, p.approval_id.as_deref())
+            .await
+        {
+            return resp;
         }
         let mut st = self.inner.messages.lock().await;
         json_result(st.chats(p.limit, p.offset.unwrap_or(0)).await)
@@ -1161,6 +1240,27 @@ impl MacosServer {
         match permissions::check(&mut probe).await {
             Ok(s) => s,
             Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+        }
+    }
+}
+
+impl MacosServer {
+    /// Runs the read-escalation gate for one Messages read call. Returns
+    /// `Some(bounded JSON)` when the call must NOT execute (approval
+    /// required / pending / denied), `None` when it may run. The gate lock
+    /// is held only for this check and dropped before the caller locks the
+    /// messages toolset; no human prompt is ever awaited here.
+    async fn read_gate_check(
+        &self,
+        tool: &str,
+        scope: &str,
+        payload: &serde_json::Value,
+        approval_id: Option<&str>,
+    ) -> Option<String> {
+        let mut gate = self.read_gate.lock().await;
+        match gate.check(tool, scope, payload, approval_id).await {
+            approvals::GateDecision::Execute => None,
+            approvals::GateDecision::Respond(v) => Some(v.to_string()),
         }
     }
 }
@@ -1511,6 +1611,10 @@ pub struct MessagesReadParams {
     /// Page offset (default 0).
     #[serde(default)]
     pub offset: Option<u32>,
+    /// Approval id from a previous approval_required response (read gate
+    /// ask mode only; re-present the identical payload).
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1545,6 +1649,10 @@ pub struct MessagesSearchParams {
     /// Page offset (default 0).
     #[serde(default)]
     pub offset: Option<u32>,
+    /// Approval id from a previous approval_required response (read gate
+    /// ask mode only; re-present the identical payload).
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1552,6 +1660,10 @@ pub struct MessagesUnreadParams {
     /// Max chats to return (default 20, max 100).
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Approval id from a previous approval_required response (read gate
+    /// ask mode only; re-present the identical payload).
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1565,6 +1677,10 @@ pub struct MessagesAttachmentsParams {
     /// Page offset (default 0).
     #[serde(default)]
     pub offset: Option<u32>,
+    /// Approval id from a previous approval_required response (read gate
+    /// ask mode only; re-present the identical payload).
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]

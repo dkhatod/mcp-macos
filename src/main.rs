@@ -41,6 +41,15 @@ struct Cli {
     /// this process holds none. Server flags above are ignored in this mode.
     #[arg(long)]
     daemon: bool,
+    /// Answer a pending read approval: --answer <approval_id> <decision>,
+    /// decision one of allow_once | always_allow | deny. Writes the answer
+    /// file the server reads on re-invocation, prints the result, and exits.
+    #[arg(long, num_args = 2, value_names = ["APPROVAL_ID", "DECISION"])]
+    answer: Option<Vec<String>>,
+    /// List pending read approvals (requests with no answer yet) as JSON
+    /// and exit.
+    #[arg(long)]
+    pending: bool,
 }
 
 #[tokio::main]
@@ -50,6 +59,46 @@ async fn main() -> anyhow::Result<()> {
         .state_dir
         .clone()
         .unwrap_or_else(mcp_macos::daemon::default_state_dir);
+
+    if let Some(pair) = cli.answer.as_deref() {
+        let (id, decision_raw) = (pair[0].as_str(), pair[1].as_str());
+        let Some(decision) = mcp_macos::approver::Decision::parse(decision_raw) else {
+            eprintln!(
+                "error: unknown decision {decision_raw:?} (expected allow_once | always_allow | deny)"
+            );
+            std::process::exit(1);
+        };
+        match mcp_macos::approver::FileApprover::write_answer_in(
+            &state_dir.join("approvals"),
+            id,
+            decision,
+        ) {
+            Ok(path) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "answered",
+                        "approval_id": id,
+                        "decision": decision.as_str(),
+                        "answer_file": path.display().to_string(),
+                    })
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.pending {
+        let approver = mcp_macos::approver::FileApprover::new(state_dir.join("approvals"));
+        println!(
+            "{}",
+            serde_json::json!({ "pending": approver.list_pending() })
+        );
+        return Ok(());
+    }
 
     let env_transport = std::env::var(ENV_TRANSPORT).ok();
     let (use_socket, transport_warning) =
