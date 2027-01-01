@@ -252,7 +252,18 @@ mtime). The index tools (`messages_sync`, `messages_search`) already use
 is `source_data_as_of`. Never present mirror data as live: if `source` is
 `"mirror"`, say the data is from a snapshot and cite `data_as_of`.
 
-### messages_read — auto
+Read gate: with `read_gate.messages = "ask"` (or `"strict"`) in
+`state_dir/mcp-macos.json`, `messages_read`, `messages_attachments`,
+`messages_search`, `messages_chats` and `messages_unread` check the scope
+against `read-allowlist.txt` before executing. Out-of-scope `ask` calls do
+not execute: they return `{"status":"approval_required","approval_id":…,
+"payload":…,"scope":…,"fix":…}`, the human answers out-of-band, and the
+agent re-invokes with the identical payload plus `approval_id`. See
+[safety.md](safety.md#read-escalation-gate-allow--ask--deny--messages).
+Default (`auto`) is unchanged. Each gated tool below accepts an optional
+`approval_id` parameter for that re-invocation.
+
+### messages_read — auto (or ask/strict under read_gate)
 
 Reads the configured Messages source via `sqlite3` — default
 `~/Library/Messages/chat.db` (needs Full Disk Access), or a configured
@@ -262,6 +273,7 @@ mirror (plain file, no TCC grant). Newest first.
 |---|---|---|
 | chat | string? | matches chat id, display name, or participant handle |
 | limit / offset | u32? | default 20 / hard max 100 |
+| approval_id | string? | id from a previous `approval_required` response (read gate only) |
 
 ```json
 {"total": 5, "source": "live", "messages": [
@@ -328,6 +340,7 @@ follow up with `messages_read(chat=…)`.
 | query | string | required, non-blank |
 | chat | string? | scope to one chat identifier/handle |
 | limit / offset | u32? | default 20 / 0, max 100 |
+| approval_id | string? | id from a previous `approval_required` response (read gate only) |
 
 ```json
 {"total": 94, "results": [
@@ -349,6 +362,7 @@ carries `source` and, for mirrors, `data_as_of`. The input for digests.
 | Param | Type | Notes |
 |---|---|---|
 | limit | u32? | max chats, default 20, max 100 |
+| approval_id | string? | id from a previous `approval_required` response (read gate only) |
 
 ```json
 {"total": 2, "source": "live", "chats": [
@@ -366,6 +380,7 @@ chat. Content stays on disk. Response carries `source` and, for mirrors,
 |---|---|---|
 | chat | string? | scope to one chat identifier/handle |
 | limit / offset | u32? | default 20 / 0, max 100 |
+| approval_id | string? | id from a previous `approval_required` response (read gate only) |
 
 ```json
 {"total": 1, "attachments": [
