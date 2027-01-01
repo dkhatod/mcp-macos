@@ -5,6 +5,10 @@
   <key>com.apple.security.app-sandbox</key><true/>
   <key>com.apple.security.files.user-selected.read-write</key><true/>
   <key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
-  <array><string>/.personai/state/chat/</string></array>
+  <array>
+    <string>/.personai/state/chat/</string>
+    <!-- read pending read-escalation requests, write <id>.answer.json -->
+    <string>/.personai/state/approvals/</string>
+  </array>
 </dict>
 </plist>

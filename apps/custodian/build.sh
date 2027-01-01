@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 APP=build/Custodian.app
 rm -rf build
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O -o "$APP/Contents/MacOS/custodian" main.swift
+swiftc -O -o "$APP/Contents/MacOS/custodian" main.swift Approver.swift
 cp Info.plist "$APP/Contents/Info.plist"
 codesign --force --sign - --identifier com.dkat.mcp-macos.custodian \
   --entitlements custodian.entitlements "$APP"

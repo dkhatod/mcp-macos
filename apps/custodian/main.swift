@@ -3,8 +3,9 @@
 // Access. No network. Its only file permission is that one folder plus a
 // write-only exception for ~/.personai/state/chat/.
 //
-// Modes: --choose (the one human UI step), --snapshot (copy/prune, default),
-// --status (one JSON object: freshness, rows, grant, last run).
+// Modes: --choose (the folder grant UI), --snapshot (copy/prune, default),
+// --status (one JSON object: freshness, rows, grant, last run, approvals),
+// --approver (native prompts for read-escalation requests; see Approver.swift).
 import Foundation
 import AppKit
 
@@ -419,6 +420,7 @@ func status() -> Int32 {
         "entries": allow.entries.count,
         "error": allow.error.map { $0 as Any } ?? NSNull(),
     ]
+    let approvalsObj = approvalsStatus(dir: defaultApprovalsDir(), now: Int(Date().timeIntervalSince1970))
     let obj: [String: Any] = [
         "healthy": proceed,
         "mirror": mirrorExists,
@@ -430,6 +432,7 @@ func status() -> Int32 {
         "fresh": fresh,
         "fresh_within_seconds": freshWithinSeconds,
         "allow": allowObj,
+        "approvals": approvalsObj,
         "bookmark": grant.present,
         "bookmark_stale": grant.stale,
         "grant": grant.state,
@@ -447,19 +450,36 @@ switch mode {
 case "--choose": exit(choose())
 case "--snapshot": exit(snapshot())
 case "--status": exit(status())
+case "--approver": exit(runApproverMode(Array(args.dropFirst())))
+case "--approver-answer": exit(runApproverAnswerMode(Array(args.dropFirst())))
+case "--approver-deny-all": exit(runApproverDenyAllMode(Array(args.dropFirst())))
+case "--approver-pause": exit(runApproverPauseMode(Array(args.dropFirst()), paused: true))
+case "--approver-resume": exit(runApproverPauseMode(Array(args.dropFirst()), paused: false))
+case "--approver-selftest": exit(runApproverSelftest())
 case "--help", "-h":
     out("""
-    usage: Custodian [--choose | --snapshot | --status]
+    usage: Custodian [--choose | --snapshot | --status | --approver | ...]
 
       --choose    pick ~/Library/Messages in a folder panel (the one human step)
       --snapshot  copy chat.db into ~/.personai/state/chat/mirror.db (default)
-      --status    print one JSON object: mirror freshness, rows, grant, last run
-                  (exit 0 when healthy, 1 when there is a problem)
+      --status    print one JSON object: mirror freshness, rows, grant, last run,
+                  approvals queue (exit 0 when healthy, 1 when there is a problem)
+      --approver  watch ~/.personai/state/approvals and prompt the human for each
+                  pending read request (Allow once / Always allow / Deny)
+      --approver-answer <request.json> <decision> [--now <unix>]
+                  headless: apply one decision to a request file atomically
+      --approver-deny-all [--approvals-dir <dir>] [--now <unix>]
+                  answer deny to every pending unexpired request
+      --approver-pause | --approver-resume
+                  stop / restart prompting (pending requests stay unanswered)
+      --approver-selftest
+                  run the headless approver contract checks in a temp dir
 
     Files: ~/.personai/state/chat/{mirror.db,mirror.json,run.json,allow.json}
+           ~/.personai/state/approvals/<id>.<request|answer>.json
     """)
     exit(0)
 default:
-    err("usage: Custodian [--choose | --snapshot | --status]")
+    err("usage: Custodian [--choose | --snapshot | --status | --approver | ...]")
     exit(64)
 }
