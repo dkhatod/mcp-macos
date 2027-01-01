@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mcp-macos custodian LaunchAgent.
+
+  Template: the home-directory placeholder in the paths below is replaced
+  with the installing user's home directory by apps/custodian/install.sh when
+  it writes ~/Library/LaunchAgents/com.dkat.mcp-macos.custodian.plist. launchd
+  does not expand ~ in ProgramArguments or WatchPaths, so the paths must be
+  concrete.
+
+  ProgramArguments points into the signed .app bundle (NOT BundleProgram: that
+  key is SMAppService-only and launchctl bootstrap rejects it with
+  "Bootstrap failed: 5: Input/output error"). Launching the binary inside the
+  bundle gives the job its own identity, sandbox container and folder grant.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.dkat.mcp-macos.custodian</string>
+
+  <!-- So System Settings -> General -> Login Items shows "Custodian",
+       not an anonymous background executable. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.dkat.mcp-macos.custodian</string>
+  </array>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HOME@/Applications/Custodian.app/Contents/MacOS/custodian</string>
+    <string>--snapshot</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Freshness, both mechanisms on purpose:
+       WatchPaths fires within seconds of a new message (Messages keeps
+       chat.db in WAL mode, so writes land in chat.db-wal; chat.db is watched
+       for checkpoints), and StartInterval guarantees the mirror is at most
+       5 minutes old even if an event is missed or the WAL is absent after a
+       reboot. ThrottleInterval 10 (launchd's default, stated explicitly)
+       turns a burst of WAL writes into at most one snapshot per 10 s; the
+       custodian also holds its own single-flight lock. It also bounds
+       launchctl kickstart: launchctl waits until launchd actually spawns the
+       job, so a kickstart issued inside the window blocks up to 10 s. -->
+  <key>WatchPaths</key>
+  <array>
+    <string>@HOME@/Library/Messages/chat.db-wal</string>
+    <string>@HOME@/Library/Messages/chat.db</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+</dict>
+</plist>
