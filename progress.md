@@ -3,6 +3,19 @@
 Newest entry on top. Read top-to-bottom to reconstruct state; prepend after
 each session. `feature_list.json` is the authoritative feature/status map.
 
+## 2026-12-31 — Released 0.2.0 (grant-scoped permissions)
+
+**Published:** `mcp-macos 0.2.0` on crates.io (`cargo publish`); `main` pushed
+to `dkhatod/mcp-macos` at `d36be97`, lightweight tag `v0.2.0` pushed (release
+workflow tars `mcp-macos` + `mcp-macosd`). CI runs queued for both.
+
+**Bump touches:** Cargo.toml (+ repository URL fixed to dkhatod), src/lib.rs
+version literal, README example, CHANGELOG `[0.2.0] — 2026-12-31`, Cargo.lock.
+
+**Note:** published from a clean `/tmp/pub` clone because a peer session had
+an untracked `tests/zz_investigation_bench.rs` in the working tree (left
+untouched; peer notified).
+
 ## 2026-12-31 — Grant-scoped permissions shipped (Tasks 1–3, Task 7 core) + docs
 
 **Landed:** `86542cf` configurable Messages source with mirror provenance;
