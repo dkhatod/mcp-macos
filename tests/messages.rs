@@ -4,9 +4,13 @@ mod common;
 
 use common::balanced;
 use mcp_macos::messages::MessagesToolset;
+use mcp_macos::messages_source::MessagesSource;
 use personai_core::macos::MockTransport;
 use personai_core::safety::SoftGate;
 use serde_json::{Value, json};
+
+/// Arbitrary live-path stand-in for builder unit assertions.
+const LIVE_DB: &str = "/Users/test/Library/Messages/chat.db";
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -318,7 +322,7 @@ async fn chats_surface_group_flag_and_participants() {
 
 #[test]
 fn unread_builder_filters_is_read_and_groups_by_chat() {
-    let script = mcp_macos::messages::unread_expr_for_test(20);
+    let script = mcp_macos::messages::unread_expr_for_test(LIVE_DB, 20);
     assert!(script.contains("m.is_from_me=0"), "{script}");
     assert!(script.contains("m.is_read=0"), "{script}");
     assert!(script.contains("GROUP BY c.ROWID"), "{script}");
@@ -344,7 +348,7 @@ async fn unread_surfaces_counts_newest_first() {
 
 #[test]
 fn attachments_builder_escapes_chat_and_lists_metadata_only() {
-    let script = mcp_macos::messages::attachments_expr_for_test(Some("O'Brien"), 20, 0);
+    let script = mcp_macos::messages::attachments_expr_for_test(LIVE_DB, Some("O'Brien"), 20, 0);
     assert!(
         script.contains("O''Brien"),
         "chat must be SQL-escaped: {script}"
@@ -377,11 +381,183 @@ async fn attachments_surface_names_sizes_without_content() {
     assert_eq!(v["attachments"][0]["bytes"], 182044);
 }
 
+// --- Configurable data source: quoting, provenance, live vs mirror -------
+
+/// Mirror fixture: a real file plus the custodian `mirror.json` stamp.
+/// The filename carries a space and an apostrophe on purpose.
+fn mirror_source() -> (tempfile::TempDir, MessagesSource, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat mirror's copy.db");
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(
+        dir.path().join("mirror.json"),
+        r#"{"at":"2027-01-01T00:51:18Z","rows":400835}"#,
+    )
+    .unwrap();
+    let path = db.display().to_string();
+    let src = MessagesSource::mirror_at(path.clone());
+    (dir, src, path)
+}
+
+/// The shell-quoted word as it appears inside the generated JXA source
+/// (`js_str` doubles the backslash that single-quote escaping introduces).
+fn js_quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''")).replace('\\', "\\\\")
+}
+
+#[test]
+fn every_builder_shell_quotes_a_configured_path_with_spaces_and_apostrophe() {
+    let path = "/Users/a b/O'Brien/mirror.db";
+    let quoted = js_quoted(path);
+    assert_eq!(quoted, "'/Users/a b/O'\\\\''Brien/mirror.db'");
+    let scripts = [
+        mcp_macos::messages::read_expr_for_test(path, Some("x"), 10, 0),
+        mcp_macos::messages::chats_expr_for_test(path, 10, 0),
+        mcp_macos::messages::unread_expr_for_test(path, 10),
+        mcp_macos::messages::attachments_expr_for_test(path, None, 10, 0),
+    ];
+    for script in &scripts {
+        assert!(
+            script.contains(&quoted),
+            "configured path not shell-quoted: {script}"
+        );
+        assert!(
+            !script.contains("sqlite3 /Users/a b/O'Brien"),
+            "raw path leaked into the shell command: {script}"
+        );
+        assert!(balanced(script), "script unbalanced: {script}");
+    }
+}
+
+#[tokio::test]
+async fn mirror_path_is_quoted_in_the_transport_script() {
+    let (_dir, src, path) = mirror_source();
+    let mut t = MockTransport::new();
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"messages":[]}}"#);
+    let mut ts = MessagesToolset::new(t).with_source(src);
+    ts.read(None, Some(5), 0).await.unwrap();
+    let script = &ts.transport.calls()[0].script;
+    let quoted = js_quoted(&path);
+    assert!(script.contains(&quoted), "path not quoted: {script}");
+    assert!(balanced(script), "script unbalanced: {script}");
+}
+
+#[tokio::test]
+async fn mirror_responses_carry_source_and_data_as_of() {
+    let (_dir, src, _path) = mirror_source();
+    let mut t = MockTransport::new();
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"messages":[]}}"#);
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"chats":[]}}"#);
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"chats":[]}}"#);
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"attachments":[]}}"#);
+    let mut ts = MessagesToolset::new(t).with_source(src);
+    let payloads = [
+        ts.read(None, Some(5), 0).await.unwrap(),
+        ts.chats(Some(5), 0).await.unwrap(),
+        ts.unread(Some(5)).await.unwrap(),
+        ts.attachments(None, Some(5), 0).await.unwrap(),
+    ];
+    for out in &payloads {
+        let v: Value = serde_json::from_str(out).unwrap();
+        assert_eq!(v["source"], "mirror", "{out}");
+        assert_eq!(v["data_as_of"], "2027-01-01T00:51:18Z", "{out}");
+        assert!(v.is_object(), "bounded single JSON object: {out}");
+    }
+}
+
+#[tokio::test]
+async fn mirror_without_mirror_json_falls_back_to_file_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mirror.db");
+    std::fs::write(&db, b"").unwrap();
+    let src = MessagesSource::mirror_at(db.display().to_string());
+    let mut t = MockTransport::new();
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"messages":[]}}"#);
+    let mut ts = MessagesToolset::new(t).with_source(src);
+    let v: Value = serde_json::from_str(&ts.read(None, None, 0).await.unwrap()).unwrap();
+    assert_eq!(v["source"], "mirror");
+    let stamp = v["data_as_of"].as_str().unwrap();
+    assert!(
+        stamp.ends_with('Z') && stamp.contains('T') && stamp.len() == 20,
+        "mtime stamp must be RFC3339 UTC: {stamp}"
+    );
+}
+
+#[tokio::test]
+async fn live_responses_say_live_and_carry_no_data_as_of() {
+    // Unconfigured default: exactly the live chat.db path, no mirror keys.
+    let mut t = MockTransport::new();
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"messages":[]}}"#);
+    t.enqueue(r#"{"ok":true,"value":{"total":0,"chats":[]}}"#);
+    let mut ts = MessagesToolset::new(t);
+    assert!(!ts.source.is_mirror);
+    let out = ts.read(None, Some(5), 0).await.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["source"], "live");
+    assert!(v.get("data_as_of").is_none(), "live has no stamp: {out}");
+    let script = &ts.transport.calls()[0].script;
+    assert!(
+        script.contains("'") && script.contains("/Library/Messages/chat.db'"),
+        "default live path is quoted: {script}"
+    );
+    let out = ts.chats(Some(5), 0).await.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["source"], "live");
+    assert!(v.get("data_as_of").is_none(), "{out}");
+}
+
+#[test]
+fn config_file_to_resolved_source_precedence_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let state = home.join(".personai/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let cfg = state.join("mcp-macos.json");
+    std::fs::write(&cfg, r#"{"messages":{"chat_db":"/config/mirror.db"}}"#).unwrap();
+    let (_, server_cfg, warnings) =
+        mcp_macos::policy::MailPolicy::load_with_config(None, None, &cfg);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let cfg_db = server_cfg.messages_chat_db.as_deref();
+
+    // Config layer wins over the default.
+    let (src, _) = MessagesSource::resolve(None, None, cfg_db, Some(&home));
+    assert_eq!(src.db_path, "/config/mirror.db");
+    assert!(src.is_mirror);
+
+    // Env wins over config.
+    let (src, _) = MessagesSource::resolve(None, Some("/env/mirror.db"), cfg_db, Some(&home));
+    assert_eq!(src.db_path, "/env/mirror.db");
+
+    // CLI wins over env and config.
+    let (src, _) = MessagesSource::resolve(
+        Some("/cli/mirror.db"),
+        Some("/env/mirror.db"),
+        cfg_db,
+        Some(&home),
+    );
+    assert_eq!(src.db_path, "/cli/mirror.db");
+
+    // Nothing configured anywhere → live default under home.
+    let absent = state.join("absent.json");
+    let (_, empty_cfg, _) = mcp_macos::policy::MailPolicy::load_with_config(None, None, &absent);
+    let (src, _) = MessagesSource::resolve(
+        None,
+        None,
+        empty_cfg.messages_chat_db.as_deref(),
+        Some(&home),
+    );
+    assert_eq!(
+        src.db_path,
+        home.join("Library/Messages/chat.db").display().to_string()
+    );
+    assert!(!src.is_mirror);
+}
+
 #[test]
 fn read_builder_excludes_tapback_stubs() {
     // Tapbacks are metadata noise (associated_message_type != 0); reads
     // should surface conversation content, not reaction stubs.
-    let script = mcp_macos::messages::read_expr_for_test(Some("a@x"), 10, 0);
+    let script = mcp_macos::messages::read_expr_for_test(LIVE_DB, Some("a@x"), 10, 0);
     assert!(
         script.contains("COALESCE(m.associated_message_type,0)=0"),
         "{script}"

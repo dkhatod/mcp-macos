@@ -20,6 +20,15 @@ pub(crate) fn js_str(s: &str) -> String {
     out
 }
 
+/// Quotes `s` as one POSIX shell word: wrap in single quotes and turn
+/// each embedded `'` into `'\''`. Safe for paths with spaces, quotes,
+/// `$`, backticks or newlines — the shell never expands inside single
+/// quotes. Config-derived text (e.g. the Messages db path) enters shell
+/// commands ONLY through this helper.
+pub(crate) fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Serializes rows one-per-line inside a JSON array so client-side output
 /// compactors degrade gracefully: they drop whole records from the middle
 /// instead of slicing through a single giant line (observed with OMP).
@@ -78,12 +87,23 @@ pub(crate) fn sql_shell_lines_js(cmd: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::js_str;
+    use super::{js_str, shell_single_quote};
 
     #[test]
     fn escapes_quotes_backslashes_and_control_chars() {
         assert_eq!(js_str("a\"b\\c"), r#""a\"b\\c""#);
         assert_eq!(js_str("line\nbreak"), "\"line\\nbreak\"");
         assert_eq!(js_str("\u{1}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn shell_single_quote_neutralizes_shell_metacharacters() {
+        assert_eq!(shell_single_quote("/plain/path.db"), "'/plain/path.db'");
+        assert_eq!(
+            shell_single_quote("/Users/a b/O'Brien/mirror.db"),
+            "'/Users/a b/O'\\''Brien/mirror.db'"
+        );
+        // $, backticks and spaces stay literal inside single quotes.
+        assert_eq!(shell_single_quote("/x/$HOME/`id`"), "'/x/$HOME/`id`'");
     }
 }

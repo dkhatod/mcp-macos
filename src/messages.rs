@@ -1,9 +1,14 @@
 //! iMessage/SMS tools.
 //!
-//! `read` goes through `sqlite3` on the chat.db (the only reliable history
-//! source; needs Full Disk Access), executed inside the JXA shell so it
-//! stays behind the same transport + error taxonomy as every other group.
-//! `send` is soft-gated.
+//! `read` goes through `sqlite3` on a SQLite history file — by default the
+//! live `~/Library/Messages/chat.db` (needs Full Disk Access), or a
+//! configured mirror read as a plain file (see [`crate::messages_source`]).
+//! It runs inside the JXA shell so it stays behind the same transport +
+//! error taxonomy as every other group. `send` is soft-gated.
+//!
+//! Provenance: every response carries `source` (`"live"` or `"mirror"`);
+//! mirror responses also carry `data_as_of` (snapshot age) so a copy is
+//! never mistaken for live data.
 //!
 //! Context discipline: `read` is paginated (`total`/`offset`/`limit`) and
 //! returns per-message metadata only.
@@ -13,7 +18,8 @@ use personai_core::safety::{GateOutcome, SoftGate};
 use serde_json::json;
 use std::time::Duration;
 
-use crate::util::{js_str, sql_shell_lines_js};
+use crate::messages_source::MessagesSource;
+use crate::util::{js_str, shell_single_quote, sql_shell_lines_js};
 use crate::{DEFAULT_LIMIT, MAX_LIMIT};
 
 /// iMessage tool group over any transport.
@@ -21,6 +27,9 @@ pub struct MessagesToolset<T: AppleTransport> {
     pub transport: T,
     /// Soft gate for sends (token store under the state dir).
     pub gate: Option<SoftGate>,
+    /// Where message history is read from (live chat.db by default, or a
+    /// configured mirror). Drives both the SQL builders and provenance.
+    pub source: MessagesSource,
 }
 
 impl<T: AppleTransport> MessagesToolset<T> {
@@ -28,7 +37,15 @@ impl<T: AppleTransport> MessagesToolset<T> {
         Self {
             transport,
             gate: None,
+            source: MessagesSource::default_live(),
         }
+    }
+
+    /// Points the toolset at another SQLite source (mirror or explicit
+    /// path). Chainable: `MessagesToolset::new(t).with_source(src)`.
+    pub fn with_source(mut self, source: MessagesSource) -> Self {
+        self.source = source;
+        self
     }
 
     /// Production constructor: gate backed by `token_store`.
@@ -39,7 +56,21 @@ impl<T: AppleTransport> MessagesToolset<T> {
                 SoftGate::new(token_store)
                     .map_err(|e| AppleError::Transport(format!("gate unavailable: {e}")))?,
             ),
+            source: MessagesSource::default_live(),
         })
+    }
+
+    /// Adds `source` plus, for a mirror, the snapshot age under
+    /// `as_of_key`. Additive keys only; the payload shape is otherwise
+    /// untouched.
+    fn stamp_provenance(&self, mut payload: serde_json::Value, as_of_key: &str) -> String {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("source".to_string(), json!(self.source.source_label()));
+            if let Some(as_of) = self.source.data_as_of() {
+                obj.insert(as_of_key.to_string(), json!(as_of));
+            }
+        }
+        crate::util::sanitize_json_text(&payload.to_string())
     }
 
     /// Reads recent messages, newest first. `chat` matches a chat id,
@@ -51,11 +82,12 @@ impl<T: AppleTransport> MessagesToolset<T> {
         offset: u32,
     ) -> Result<String, AppleError> {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        let expr = read_expr(chat.as_deref(), limit, offset);
+        let expr = read_expr(&self.source.db_path, chat.as_deref(), limit, offset);
         match run_jxa_json(&mut self.transport, &expr).await {
-            Ok(v) => Ok(crate::util::sanitize_json_text(
-                &crate::util::unwrap_string_payload(v)?.to_string(),
-            )),
+            Ok(v) => {
+                let payload = crate::util::unwrap_string_payload(v)?;
+                Ok(self.stamp_provenance(payload, "data_as_of"))
+            }
             Err(e @ AppleError::Parse(_)) => {
                 // Live-quirk diagnostic: dump the raw osascript stdout so
                 // the user can see what broke the single-line envelope.
@@ -91,21 +123,23 @@ impl<T: AppleTransport> MessagesToolset<T> {
     /// message count, last activity), most recent first. Auto-tier.
     pub async fn chats(&mut self, limit: Option<u32>, offset: u32) -> Result<String, AppleError> {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        let v = run_jxa_json(&mut self.transport, &chats_expr(limit, offset)).await?;
-        Ok(crate::util::sanitize_json_text(
-            &crate::util::unwrap_string_payload(v)?.to_string(),
-        ))
+        let expr = chats_expr(&self.source.db_path, limit, offset);
+        let v = run_jxa_json(&mut self.transport, &expr).await?;
+        let payload = crate::util::unwrap_string_payload(v)?;
+        Ok(self.stamp_provenance(payload, "data_as_of"))
     }
 
-    /// Mirror chat.db into `index.db` via the shared engine handle.
+    /// Mirror the configured history source into `index.db` via the shared
+    /// engine handle. The response names the source it synced from.
     pub async fn sync_index(
         &mut self,
         h: &personai_core::index::IndexHandle,
         full: bool,
     ) -> Result<String, AppleError> {
-        crate::messages_index::sync_messages(
+        crate::messages_index::sync_messages_from(
             &mut self.transport,
             h,
+            &self.source,
             full,
             crate::messages_index::BATCH_ROWS,
         )
@@ -115,10 +149,10 @@ impl<T: AppleTransport> MessagesToolset<T> {
     /// Per-chat unread counts, heaviest first — triage/digest input.
     pub async fn unread(&mut self, limit: Option<u32>) -> Result<String, AppleError> {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        let v = run_jxa_json(&mut self.transport, &unread_expr(limit)).await?;
-        Ok(crate::util::sanitize_json_text(
-            &crate::util::unwrap_string_payload(v)?.to_string(),
-        ))
+        let expr = unread_expr(&self.source.db_path, limit);
+        let v = run_jxa_json(&mut self.transport, &expr).await?;
+        let payload = crate::util::unwrap_string_payload(v)?;
+        Ok(self.stamp_provenance(payload, "data_as_of"))
     }
 
     /// Lists attachment metadata (name/mime/bytes/date), optionally scoped
@@ -130,14 +164,10 @@ impl<T: AppleTransport> MessagesToolset<T> {
         offset: u32,
     ) -> Result<String, AppleError> {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        let v = run_jxa_json(
-            &mut self.transport,
-            &attachments_expr(chat.as_deref(), limit, offset),
-        )
-        .await?;
-        Ok(crate::util::sanitize_json_text(
-            &crate::util::unwrap_string_payload(v)?.to_string(),
-        ))
+        let expr = attachments_expr(&self.source.db_path, chat.as_deref(), limit, offset);
+        let v = run_jxa_json(&mut self.transport, &expr).await?;
+        let payload = crate::util::unwrap_string_payload(v)?;
+        Ok(self.stamp_provenance(payload, "data_as_of"))
     }
 
     /// Sends an iMessage/SMS. Soft-gated like [`crate::mail::MailToolset::send`].
@@ -187,8 +217,8 @@ fn sql_str(s: &str) -> String {
 /// previous two-command version reported the global DB size and could
 /// disagree with the page). Newlines are stripped from text in SQL because
 /// sqlite3 emits one line per row.
-fn read_expr(chat: Option<&str>, limit: u32, offset: u32) -> String {
-    let db = "$HOME/Library/Messages/chat.db";
+fn read_expr(db: &str, chat: Option<&str>, limit: u32, offset: u32) -> String {
+    let db = shell_single_quote(db);
     let chat_filter = match chat {
         Some(c) => format!(
             " AND (c.chat_identifier={} OR h.id={} OR c.display_name={})",
@@ -230,8 +260,8 @@ fn read_expr(chat: Option<&str>, limit: u32, offset: u32) -> String {
             + ") payload.more = true;\n  return JSON.stringify(payload);\n})()\n")
 }
 
-fn chats_expr(limit: u32, offset: u32) -> String {
-    let db = "$HOME/Library/Messages/chat.db";
+fn chats_expr(db: &str, limit: u32, offset: u32) -> String {
+    let db = shell_single_quote(db);
     let cmd = format!(
         "sqlite3 -separator '|||' {db} \"\
          SELECT COUNT(*) FROM chat; \
@@ -272,8 +302,8 @@ fn chats_expr(limit: u32, offset: u32) -> String {
 })()"#
 }
 
-fn unread_expr(limit: u32) -> String {
-    let db = "$HOME/Library/Messages/chat.db";
+fn unread_expr(db: &str, limit: u32) -> String {
+    let db = shell_single_quote(db);
     let from_join = "FROM message m \
              JOIN chat_message_join cmj ON cmj.message_id=m.ROWID \
              JOIN chat c ON c.ROWID=cmj.chat_id";
@@ -302,8 +332,8 @@ fn unread_expr(limit: u32) -> String {
 })()"#
 }
 
-fn attachments_expr(chat: Option<&str>, limit: u32, offset: u32) -> String {
-    let db = "$HOME/Library/Messages/chat.db";
+fn attachments_expr(db: &str, chat: Option<&str>, limit: u32, offset: u32) -> String {
+    let db = shell_single_quote(db);
     let from_join = "FROM attachment a \
              JOIN message_attachment_join maj ON maj.attachment_id=a.ROWID \
              JOIN message m ON m.ROWID=maj.message_id \
@@ -367,13 +397,17 @@ fn send_expr(to: &str, body: &str) -> String {
 }
 
 /// Test seams: builder visibility without widening the public API beyond
-/// what integration contracts need.
-pub fn unread_expr_for_test(limit: u32) -> String {
-    unread_expr(limit)
+/// what integration contracts need. `db` is the raw path — the builder
+/// shell-quotes it exactly like production does.
+pub fn unread_expr_for_test(db: &str, limit: u32) -> String {
+    unread_expr(db, limit)
 }
-pub fn attachments_expr_for_test(chat: Option<&str>, limit: u32, offset: u32) -> String {
-    attachments_expr(chat, limit, offset)
+pub fn attachments_expr_for_test(db: &str, chat: Option<&str>, limit: u32, offset: u32) -> String {
+    attachments_expr(db, chat, limit, offset)
 }
-pub fn read_expr_for_test(chat: Option<&str>, limit: u32, offset: u32) -> String {
-    read_expr(chat, limit, offset)
+pub fn read_expr_for_test(db: &str, chat: Option<&str>, limit: u32, offset: u32) -> String {
+    read_expr(db, chat, limit, offset)
+}
+pub fn chats_expr_for_test(db: &str, limit: u32, offset: u32) -> String {
+    chats_expr(db, limit, offset)
 }

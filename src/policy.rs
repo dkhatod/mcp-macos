@@ -53,6 +53,15 @@ impl FolderId {
     }
 }
 
+/// Settings in `mcp-macos.json` that are not part of the mail policy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerConfig {
+    /// `messages.chat_db` — path to an alternate Messages SQLite file
+    /// (e.g. the custodian mirror). Precedence: `--messages-chat-db` >
+    /// `MCP_MACOS_CHAT_DB` > this key > the live chat.db default.
+    pub messages_chat_db: Option<String>,
+}
+
 /// Startup mail policy: explicit folder allowlist (if any) and the
 /// convenience default send identity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,8 +80,21 @@ impl MailPolicy {
         cli_default_from: Option<&str>,
         config_path: &Path,
     ) -> (Self, Vec<String>) {
+        let (policy, _, warnings) =
+            Self::load_with_config(cli_folders, cli_default_from, config_path);
+        (policy, warnings)
+    }
+
+    /// Same as [`MailPolicy::load`], also returning the non-mail settings
+    /// from the same file (`ServerConfig`). One read, one warning stream.
+    pub fn load_with_config(
+        cli_folders: Option<&str>,
+        cli_default_from: Option<&str>,
+        config_path: &Path,
+    ) -> (Self, ServerConfig, Vec<String>) {
         let mut warnings = Vec::new();
         let mut policy = Self::default();
+        let mut server = ServerConfig::default();
 
         match std::fs::read_to_string(config_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -85,7 +107,7 @@ impl MailPolicy {
                     "config: malformed JSON in {}: {e}; using defaults",
                     config_path.display()
                 )),
-                Ok(value) => apply_file(&value, &mut policy, &mut warnings),
+                Ok(value) => apply_file(&value, &mut policy, &mut server, &mut warnings),
             },
         }
 
@@ -101,53 +123,85 @@ impl MailPolicy {
             }
         }
 
-        (policy, warnings)
+        (policy, server, warnings)
     }
 }
 
-/// Applies the parsed config file onto `policy` (file layer only; CLI
-/// overrides are applied afterwards by [`MailPolicy::load`]).
-fn apply_file(value: &serde_json::Value, policy: &mut MailPolicy, warnings: &mut Vec<String>) {
+/// Applies the parsed config file onto `policy` and `server` (file layer
+/// only; CLI overrides are applied afterwards by [`MailPolicy::load`]).
+/// Top-level sections: `mail` and `messages`.
+fn apply_file(
+    value: &serde_json::Value,
+    policy: &mut MailPolicy,
+    server: &mut ServerConfig,
+    warnings: &mut Vec<String>,
+) {
     let Some(top) = value.as_object() else {
         warnings.push("config: top level must be a JSON object; ignoring file".to_string());
         return;
     };
     for (key, val) in top {
-        if key != "mail" {
-            warnings.push(format!("config: unknown entry '{key}' ignored"));
-            continue;
-        }
-        let Some(mail) = val.as_object() else {
-            warnings.push("config: 'mail' must be an object; ignored".to_string());
-            continue;
-        };
-        for (key, val) in mail {
-            match key.as_str() {
-                "folders_allow" => match val.as_array() {
-                    Some(items) => {
-                        let mut list = Vec::new();
-                        for item in items {
-                            match item.as_str().and_then(FolderId::parse) {
-                                Some(id) => list.push(id),
-                                None => warnings.push(format!(
-                                    "config: ignoring invalid folder entry '{item}'"
-                                )),
+        match key.as_str() {
+            "mail" => {
+                let Some(mail) = val.as_object() else {
+                    warnings.push("config: 'mail' must be an object; ignored".to_string());
+                    continue;
+                };
+                for (key, val) in mail {
+                    match key.as_str() {
+                        "folders_allow" => match val.as_array() {
+                            Some(items) => {
+                                let mut list = Vec::new();
+                                for item in items {
+                                    match item.as_str().and_then(FolderId::parse) {
+                                        Some(id) => list.push(id),
+                                        None => warnings.push(format!(
+                                            "config: ignoring invalid folder entry '{item}'"
+                                        )),
+                                    }
+                                }
+                                policy.folders = Some(list);
+                            }
+                            None => warnings.push(
+                                "config: 'folders_allow' must be an array of strings; ignored"
+                                    .to_string(),
+                            ),
+                        },
+                        "default_from" => {
+                            match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                Some(addr) => policy.default_from = Some(addr.to_string()),
+                                None => warnings.push(
+                                    "config: 'default_from' must be a non-empty string; ignored"
+                                        .to_string(),
+                                ),
                             }
                         }
-                        policy.folders = Some(list);
+                        other => {
+                            warnings.push(format!("config: unknown entry 'mail.{other}' ignored"))
+                        }
                     }
-                    None => warnings.push(
-                        "config: 'folders_allow' must be an array of strings; ignored".to_string(),
-                    ),
-                },
-                "default_from" => match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(addr) => policy.default_from = Some(addr.to_string()),
-                    None => warnings.push(
-                        "config: 'default_from' must be a non-empty string; ignored".to_string(),
-                    ),
-                },
-                other => warnings.push(format!("config: unknown entry 'mail.{other}' ignored")),
+                }
             }
+            "messages" => {
+                let Some(messages) = val.as_object() else {
+                    warnings.push("config: 'messages' must be an object; ignored".to_string());
+                    continue;
+                };
+                for (key, val) in messages {
+                    match key.as_str() {
+                        "chat_db" => match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(path) => server.messages_chat_db = Some(path.to_string()),
+                            None => warnings.push(
+                                "config: 'messages.chat_db' must be a non-empty string; ignored"
+                                    .to_string(),
+                            ),
+                        },
+                        other => warnings
+                            .push(format!("config: unknown entry 'messages.{other}' ignored")),
+                    }
+                }
+            }
+            other => warnings.push(format!("config: unknown entry '{other}' ignored")),
         }
     }
 }
@@ -594,6 +648,46 @@ mod tests {
         ];
         let (pairs, _, _) = resolve_selection(&entries, &scope);
         assert_eq!(pairs.len(), 1);
+    }
+
+    #[test]
+    fn messages_chat_db_is_read_alongside_mail_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-macos.json");
+        std::fs::write(
+            &path,
+            r#"{"mail":{"default_from":"f@x"},"messages":{"chat_db":"/Users/a b/O'Brien/mirror.db"}}"#,
+        )
+        .unwrap();
+        let (policy, server, warnings) = MailPolicy::load_with_config(None, None, &path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(policy.default_from.as_deref(), Some("f@x"));
+        assert_eq!(
+            server.messages_chat_db.as_deref(),
+            Some("/Users/a b/O'Brien/mirror.db")
+        );
+    }
+
+    #[test]
+    fn messages_section_warns_on_unknown_and_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-macos.json");
+        std::fs::write(
+            &path,
+            r#"{"messages":{"chat_db":"   ","nope":1},"mail":{}}"#,
+        )
+        .unwrap();
+        let (_, server, warnings) = MailPolicy::load_with_config(None, None, &path);
+        assert_eq!(server.messages_chat_db, None);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.starts_with("config:")));
+        assert!(warnings.iter().any(|w| w.contains("'messages.chat_db'")));
+        assert!(warnings.iter().any(|w| w.contains("'messages.nope'")));
+
+        std::fs::write(&path, r#"{"messages":"not-an-object"}"#).unwrap();
+        let (_, _, warnings) = MailPolicy::load_with_config(None, None, &path);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("'messages'"), "{warnings:?}");
     }
 
     #[test]

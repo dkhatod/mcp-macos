@@ -30,6 +30,7 @@ pub mod mail;
 pub mod mail_index;
 pub mod messages;
 pub mod messages_index;
+pub mod messages_source;
 pub mod notifications;
 pub mod permissions;
 pub mod policy;
@@ -185,12 +186,33 @@ impl MacosServer {
 
     /// Build a server exposing only the enabled groups (spec §11.1), with
     /// the Mail identity/folder policy and effective scope resolved by the
-    /// caller (`main.rs`: CLI/file policy validated against live folders).
+    /// caller (`main.rs`: CLI/file policy validated against live folders)
+    /// and the live `~/Library/Messages/chat.db` as the Messages source.
     pub fn new_with_tools(
         state_dir: std::path::PathBuf,
         enabled: EnabledTools,
         policy: policy::MailPolicy,
         scope: policy::EffectiveScope,
+    ) -> Self {
+        Self::new_with_tools_and_source(
+            state_dir,
+            enabled,
+            policy,
+            scope,
+            messages_source::MessagesSource::default_live(),
+        )
+    }
+
+    /// Same as [`MacosServer::new_with_tools`], but with the Messages
+    /// history source resolved by the caller (`--messages-chat-db` /
+    /// `MCP_MACOS_CHAT_DB` / `messages.chat_db` in the state config, or the
+    /// live default). Drives both the SQL builders and the index sync.
+    pub fn new_with_tools_and_source(
+        state_dir: std::path::PathBuf,
+        enabled: EnabledTools,
+        policy: policy::MailPolicy,
+        scope: policy::EffectiveScope,
+        messages_source: messages_source::MessagesSource,
     ) -> Self {
         let gated = |store: &str| state_dir.join(store);
         let state = ServerState {
@@ -207,7 +229,8 @@ impl MacosServer {
                     .unwrap_or_else(|e| {
                         eprintln!("messages gate unavailable ({e}); messages_send will refuse");
                         MessagesToolset::new(JxaTransport)
-                    }),
+                    })
+                    .with_source(messages_source),
             ),
             calendar: Mutex::new(
                 CalendarToolset::with_gate(JxaTransport, gated("tokens.calendar.json"))
@@ -757,7 +780,7 @@ impl MacosServer {
     // --- Messages -----------------------------------------------------------
 
     #[tool(
-        description = "Read recent iMessage/SMS history, newest first. Returns {total, offset, limit, messages:[{from, direction, text, date}]}. chat optionally filters by chat id, display name, or participant handle.",
+        description = "Read recent iMessage/SMS history, newest first. Returns {total, offset, limit, messages:[{from, direction, text, date}], source}. chat optionally filters by chat id, display name, or participant handle. source is \"live\" (default ~/Library/Messages/chat.db) or \"mirror\" (a configured snapshot; mirror responses also carry data_as_of, the RFC3339 snapshot time — say so when reporting, never present mirror data as live).",
         annotations(read_only_hint = true)
     )]
     async fn messages_read(&self, Parameters(p): Parameters<MessagesReadParams>) -> String {
@@ -769,7 +792,7 @@ impl MacosServer {
     }
 
     #[tool(
-        description = "Mirror chat.db history into the local search index (state_dir/index.db). Incremental by ROWID watermark — typically seconds. Run once per session BEFORE messages_search. full:true rebuilds from scratch (heals edited/deleted drift).",
+        description = "Mirror Messages history (configured source: live chat.db or mirror) into the local search index (state_dir/index.db). Incremental by ROWID watermark — typically seconds. Run once per session BEFORE messages_search. full:true rebuilds from scratch (heals edited/deleted drift). Response carries source:\"live\"|\"mirror\"; mirrors also carry source_data_as_of (snapshot time), while data_as_of stays the newest synced message date.",
         annotations(read_only_hint = true)
     )]
     pub async fn messages_sync(&self, Parameters(p): Parameters<MessagesSyncParams>) -> String {
@@ -791,7 +814,7 @@ impl MacosServer {
     }
 
     #[tool(
-        description = "Full-text search over ALL synced iMessage/SMS history. Bounded snippets (never full texts), newest first, data_as_of freshness marker — pair with messages_read(chat=…) for surrounding context. Requires a prior messages_sync this session.",
+        description = "Full-text search over ALL synced iMessage/SMS history. Bounded snippets (never full texts), newest first, data_as_of freshness marker (plus source:\"live\"|\"mirror\" and, for mirrors, source_data_as_of from the last sync) — pair with messages_read(chat=…) for surrounding context. Requires a prior messages_sync this session.",
         annotations(read_only_hint = true)
     )]
     pub async fn messages_search(&self, Parameters(p): Parameters<MessagesSearchParams>) -> String {
@@ -828,7 +851,7 @@ impl MacosServer {
     }
 
     #[tool(
-        description = "Per-chat UNREAD counts, heaviest chats first — real-time from chat.db; the input for digests and triage.",
+        description = "Per-chat UNREAD counts, heaviest chats first — read from the configured Messages source (live chat.db or mirror; response carries source and, for mirrors, data_as_of); the input for digests and triage.",
         annotations(read_only_hint = true)
     )]
     pub async fn messages_unread(&self, Parameters(p): Parameters<MessagesUnreadParams>) -> String {
@@ -840,7 +863,7 @@ impl MacosServer {
     }
 
     #[tool(
-        description = "List MESSAGE ATTACHMENT metadata (name/mime/bytes/date), optionally scoped to one chat. Never returns file content.",
+        description = "List MESSAGE ATTACHMENT metadata (name/mime/bytes/date), optionally scoped to one chat. Never returns file content. Response carries source (\"live\"|\"mirror\") and data_as_of for mirrors.",
         annotations(read_only_hint = true)
     )]
     pub async fn messages_attachments(

@@ -48,8 +48,17 @@ fn stale_opener_with_mail_only_list_is_rejected_on_v2_file() {
 
 // --- Cycle B: incremental sync by chat.db ROWID watermark ------------------
 
-use mcp_macos::messages_index::{sync_expr, sync_messages};
+use mcp_macos::messages_index::{sync_expr, sync_messages, sync_messages_from};
+use mcp_macos::messages_source::MessagesSource;
 use personai_core::macos::MockTransport;
+
+const LIVE_DB: &str = "/Users/test/Library/Messages/chat.db";
+
+/// Shell-quoted word as it appears inside the generated JXA source (`js_str`
+/// doubles the backslash introduced by single-quote escaping).
+fn js_quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''")).replace('\\', "\\\\")
+}
 
 fn envelope(rows: Value) -> String {
     // Mirror production: the JXA mapper returns a preserialized STRING.
@@ -58,7 +67,8 @@ fn envelope(rows: Value) -> String {
 
 #[test]
 fn sync_builder_filters_tapbacks_pages_by_rowid_and_emits_json_rows() {
-    let s = sync_expr(41, 2000);
+    let s = sync_expr(41, 2000, LIVE_DB);
+    assert!(s.contains("'/Users/test/Library/Messages/chat.db'"), "{s}");
     assert!(s.contains("m.ROWID > 41"), "{s}");
     assert!(s.contains("associated_message_type,0)=0"), "{s}");
     assert!(s.contains("LIMIT 2000"), "{s}");
@@ -69,6 +79,104 @@ fn sync_builder_filters_tapbacks_pages_by_rowid_and_emits_json_rows() {
     );
     assert!(s.contains("JSON.parse"), "rows parse individually: {s}");
     assert!(s.contains("split(/\\r\\n|\\r|\\n/)"), "{s}");
+}
+
+#[test]
+fn sync_builder_shell_quotes_a_configured_path() {
+    let path = "/Users/a b/O'Brien/mirror.db";
+    let s = sync_expr(0, 100, path);
+    assert!(
+        s.contains(&format!("sqlite3 {}", js_quoted(path))),
+        "path not shell-quoted: {s}"
+    );
+    assert!(!s.contains("$HOME/Library/Messages/chat.db"), "{s}");
+}
+
+#[tokio::test]
+async fn mirror_sync_reads_configured_path_and_stamps_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat mirror's copy.db");
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(
+        dir.path().join("mirror.json"),
+        r#"{"at":"2027-01-01T00:51:18Z","rows":400835}"#,
+    )
+    .unwrap();
+    let source = MessagesSource::mirror_at(db.display().to_string());
+
+    let h = handle("mirror.db");
+    let mut t = MockTransport::new();
+    t.enqueue(&envelope(json!([
+        {"i": 7, "c": "chat-x", "f": 0, "s": "+1555", "t": "from the mirror", "d": "2026-08-01T00:00:00Z"}
+    ])));
+    t.enqueue(&envelope(json!([])));
+    let out = sync_messages_from(&mut t, &h, &source, false, 2000)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["synced"], 1);
+    assert_eq!(v["source"], "mirror");
+    assert_eq!(v["source_data_as_of"], "2027-01-01T00:51:18Z");
+    // data_as_of keeps its existing meaning: newest synced message date.
+    assert_eq!(v["data_as_of"], "2026-08-01T00:00:00Z");
+
+    let script = &t.calls()[0].script;
+    let quoted = js_quoted(&db.display().to_string());
+    assert!(script.contains(&quoted), "configured db not used: {script}");
+    assert!(
+        !script.contains("Library/Messages/chat.db"),
+        "mirror sync must not touch chat.db: {script}"
+    );
+
+    // Watermark records the source so messages_search can echo it.
+    let (_, _, counts_raw) = h.watermark("messages", "chatdb").unwrap().unwrap();
+    let counts: Value = serde_json::from_str(&counts_raw).unwrap();
+    assert_eq!(counts["count"], 1);
+    assert_eq!(counts["source"], "mirror");
+    assert_eq!(counts["source_data_as_of"], "2027-01-01T00:51:18Z");
+
+    // Search over the synced index reports the same provenance.
+    let found = mcp_macos::messages_index::search_messages(
+        &h,
+        &mcp_macos::messages_index::MsgQuery {
+            query: "mirror",
+            chat: None,
+            limit: 5,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let fv: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(fv["source"], "mirror");
+    assert_eq!(fv["source_data_as_of"], "2027-01-01T00:51:18Z");
+    assert_eq!(fv["data_as_of"], "7", "watermark stays the rowid");
+}
+
+#[tokio::test]
+async fn live_sync_says_live_without_source_data_as_of() {
+    let h = handle("live.db");
+    let mut t = MockTransport::new();
+    t.enqueue(&envelope(json!([
+        {"i": 3, "c": "a@x", "f": 0, "s": "a@x", "t": "live", "d": "2026-08-02T00:00:00Z"}
+    ])));
+    t.enqueue(&envelope(json!([])));
+    let out = sync_messages(&mut t, &h, false, 2000).await.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["source"], "live");
+    assert!(
+        v.get("source_data_as_of").is_none(),
+        "live sync carries no snapshot age: {out}"
+    );
+    let script = &t.calls()[0].script;
+    assert!(
+        script.contains("/Library/Messages/chat.db'"),
+        "default live path used: {script}"
+    );
+    let (_, _, counts_raw) = h.watermark("messages", "chatdb").unwrap().unwrap();
+    let counts: Value = serde_json::from_str(&counts_raw).unwrap();
+    assert_eq!(counts["source"], "live");
+    assert!(counts.get("source_data_as_of").is_none());
 }
 
 #[tokio::test]

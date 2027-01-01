@@ -1,6 +1,7 @@
 //! mcp-macos binary: serves the MCP server over stdio.
 
 use clap::Parser;
+use mcp_macos::messages_source::{ENV_CHAT_DB, MessagesSource};
 use personai_core::macos::{AppleError, JxaTransport, run_jxa_json};
 use rmcp::ServiceExt;
 use rmcp::transport::io::stdio;
@@ -28,6 +29,13 @@ struct Cli {
     /// Overrides the config file's mail.default_from.
     #[arg(long)]
     mail_default_from: Option<String>,
+    /// Path to an alternate Messages SQLite database — typically the
+    /// custodian mirror at ~/.personai/state/chat/mirror.db, read as a
+    /// plain file with no TCC grant. Precedence: this flag > the
+    /// MCP_MACOS_CHAT_DB env var > messages.chat_db in
+    /// state_dir/mcp-macos.json > default ~/Library/Messages/chat.db.
+    #[arg(long)]
+    messages_chat_db: Option<String>,
 }
 
 #[tokio::main]
@@ -44,11 +52,40 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = state_dir.join("mcp-macos.json");
-    let (policy, mut warns) = mcp_macos::policy::MailPolicy::load(
+    let (policy, server_cfg, mut warns) = mcp_macos::policy::MailPolicy::load_with_config(
         cli.mail_folders.as_deref(),
         cli.mail_default_from.as_deref(),
         &cfg,
     );
+
+    // Messages history source: CLI > env > config > live chat.db.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let env_chat_db = std::env::var(ENV_CHAT_DB).ok();
+    let (messages_source, mwarns) = MessagesSource::resolve(
+        cli.messages_chat_db.as_deref(),
+        env_chat_db.as_deref(),
+        server_cfg.messages_chat_db.as_deref(),
+        home.as_deref(),
+    );
+    warns.extend(mwarns);
+    if messages_source.is_mirror {
+        match messages_source.data_as_of() {
+            Some(as_of) if !as_of.is_empty() => eprintln!(
+                "messages: reading mirror {} (as of {as_of})",
+                messages_source.db_path
+            ),
+            _ => eprintln!(
+                "messages: reading mirror {} (no snapshot age available)",
+                messages_source.db_path
+            ),
+        }
+        if !std::path::Path::new(&messages_source.db_path).exists() {
+            warns.push(format!(
+                "messages: mirror not found at {} — messages_read will error until the custodian writes it",
+                messages_source.db_path
+            ));
+        }
+    }
 
     // Degraded mode: if Mail cannot be reached at startup (app closed, TCC
     // denial, …), warn and fall back to an open scope instead of exiting.
@@ -73,7 +110,13 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("warning: {w}");
     }
 
-    let server = mcp_macos::MacosServer::new_with_tools(state_dir, enabled, policy, scope);
+    let server = mcp_macos::MacosServer::new_with_tools_and_source(
+        state_dir,
+        enabled,
+        policy,
+        scope,
+        messages_source,
+    );
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
     Ok(())

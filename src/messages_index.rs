@@ -1,9 +1,13 @@
-//! Messages corpus index: chat.db → `msg_messages` mirror with FTS5,
+//! Messages corpus index: the configured SQLite history source (live
+//! chat.db by default, or a mirror) → `msg_messages` mirror with FTS5,
 //! incremental by the monotone `message.ROWID` watermark.
 
 use personai_core::index::{IndexError, IndexHandle};
 use personai_core::macos::{AppleError, AppleTransport};
 use serde_json::{Value, json};
+
+use crate::messages_source::MessagesSource;
+use crate::util::shell_single_quote;
 
 const SOURCE: &str = "messages";
 const SCOPE: &str = "chatdb";
@@ -30,9 +34,10 @@ fn apple(e: impl std::fmt::Display) -> AppleError {
 /// One batched pull of message metadata newer than `after_rowid`.
 /// Tapback/reaction stubs (`associated_message_type != 0`) are excluded at
 /// the source — they are metadata noise, not content.
-pub fn sync_expr(after_rowid: i64, batch: u32) -> String {
+pub fn sync_expr(after_rowid: i64, batch: u32, db: &str) -> String {
+    let db = shell_single_quote(db);
     let cmd = format!(
-        "sqlite3 $HOME/Library/Messages/chat.db \"\
+        "sqlite3 {db} \"\
          SELECT json_object(\
            'i', m.ROWID,\
            'c', COALESCE(c.chat_identifier,''),\
@@ -90,11 +95,15 @@ fn parse_rows(v: &Value) -> Vec<MsgRow> {
         .unwrap_or_default()
 }
 
-/// Incremental mirror of chat.db into `index.db`. `full` clears the table
-/// first (heals edits/deletes drift). Commits per batch — resumable.
-pub async fn sync_messages<T: AppleTransport>(
+/// Incremental mirror of the configured source into `index.db`. `full`
+/// clears the table first (heals edits/deletes drift). Commits per batch —
+/// resumable. The response names the source (`source`); mirrors also
+/// carry `source_data_as_of` (snapshot age). `data_as_of` keeps its
+/// existing meaning: newest message date synced.
+pub async fn sync_messages_from<T: AppleTransport>(
     t: &mut T,
     h: &IndexHandle,
+    source: &MessagesSource,
     full: bool,
     batch: u32,
 ) -> Result<String, AppleError> {
@@ -122,7 +131,7 @@ pub async fn sync_messages<T: AppleTransport>(
             truncated = true;
             break;
         }
-        let expr = sync_expr(after, batch);
+        let expr = sync_expr(after, batch, &source.db_path);
         let v = crate::run_jxa_json_pub(t, &expr).await?;
         // Production mapper returns a PRESERIALIZED string payload.
         let v = match v {
@@ -180,18 +189,37 @@ pub async fn sync_messages<T: AppleTransport>(
         .remove(0)["n"]
         .as_i64()
         .unwrap_or(0);
-    h.set_watermark(SOURCE, SCOPE, &after.to_string(), &json!({"count": count}))
+    let source_as_of = source.data_as_of();
+    let mut counts = json!({"count": count, "source": source.source_label()});
+    if let Some(as_of) = &source_as_of {
+        counts["source_data_as_of"] = json!(as_of);
+    }
+    h.set_watermark(SOURCE, SCOPE, &after.to_string(), &counts)
         .map_err(apple)?;
 
     let mut out = json!({
         "synced": synced, "batches": batches, "total_indexed": count,
         "data_as_of": last_date,
         "duration_ms": started.elapsed().as_millis() as u64,
+        "source": source.source_label(),
     });
+    if let Some(as_of) = &source_as_of {
+        out["source_data_as_of"] = json!(as_of);
+    }
     if truncated {
         out["truncated"] = json!(true);
     }
     Ok(out.to_string())
+}
+
+/// Back-compat wrapper: sync from the default live chat.db.
+pub async fn sync_messages<T: AppleTransport>(
+    t: &mut T,
+    h: &IndexHandle,
+    full: bool,
+    batch: u32,
+) -> Result<String, AppleError> {
+    sync_messages_from(t, h, &MessagesSource::default_live(), full, batch).await
 }
 
 /// Query parameters for index-mode message search.
@@ -266,16 +294,25 @@ pub async fn search_messages(h: &IndexHandle, q: &MsgQuery<'_>) -> Result<String
         })
         .collect();
 
-    let data_as_of = h
-        .watermark(SOURCE, SCOPE)?
-        .map(|(wm, _, _)| wm)
-        .unwrap_or_default();
-    Ok(json!({
+    let wm = h.watermark(SOURCE, SCOPE)?;
+    let data_as_of = wm.as_ref().map(|(w, _, _)| w.clone()).unwrap_or_default();
+    let mut out = json!({
         "total": total,
         "offset": q.offset,
         "limit": q.limit,
         "results": results,
         "data_as_of": data_as_of,
-    })
-    .to_string())
+    });
+    // Source provenance recorded at sync time travels with the index, so
+    // an agent can tell an index built from a mirror from a live one.
+    let counts: Value = wm
+        .as_ref()
+        .and_then(|(_, _, c)| serde_json::from_str(c).ok())
+        .unwrap_or(Value::Null);
+    for key in ["source", "source_data_as_of"] {
+        if let Some(v) = counts.get(key).and_then(Value::as_str) {
+            out[key] = json!(v);
+        }
+    }
+    Ok(out.to_string())
 }

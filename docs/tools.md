@@ -226,10 +226,37 @@ message, threading headers preserved.
 
 ## Messages
 
+Message history is read from SQLite through `sqlite3`. The default source is
+the live `~/Library/Messages/chat.db` (needs Full Disk Access for the
+process running the server). An operator can point the tools at another
+SQLite file instead — typically the custodian mirror at
+`~/.personai/state/chat/mirror.db`, a 0600 plain file read with no TCC
+grant at all (same schema — it is a `sqlite3 .backup` of `chat.db`, so only
+the path changes).
+
+Data-source precedence (first non-empty wins):
+
+1. `--messages-chat-db <path>` CLI flag
+2. `MCP_MACOS_CHAT_DB` environment variable
+3. `messages.chat_db` in `state_dir/mcp-macos.json`, e.g.
+   `{"messages":{"chat_db":"/Users/you/.personai/state/chat/mirror.db"}}`
+   (`~/…` expands against `$HOME`)
+4. default `~/Library/Messages/chat.db` (live)
+
+Provenance: every Messages response carries `source` — `"live"` for the
+default `chat.db`, `"mirror"` for any other configured path. Mirror
+responses also carry the snapshot age: `data_as_of` (RFC3339 UTC — the
+custodian's `mirror.json` `at` when present, else the database file's
+mtime). The index tools (`messages_sync`, `messages_search`) already use
+`data_as_of` for their own watermark, so on those the mirror snapshot stamp
+is `source_data_as_of`. Never present mirror data as live: if `source` is
+`"mirror"`, say the data is from a snapshot and cite `data_as_of`.
+
 ### messages_read — auto
 
-Reads `~/Library/Messages/chat.db` via `sqlite3` (needs Full Disk Access).
-Newest first.
+Reads the configured Messages source via `sqlite3` — default
+`~/Library/Messages/chat.db` (needs Full Disk Access), or a configured
+mirror (plain file, no TCC grant). Newest first.
 
 | Param | Type | Notes |
 |---|---|---|
@@ -237,10 +264,13 @@ Newest first.
 | limit / offset | u32? | default 20 / hard max 100 |
 
 ```json
-{"total": 5, "messages": [
+{"total": 5, "source": "live", "messages": [
   {"from": "+15550001111", "direction": "in", "text": "Call me",
    "date": "2026-08-19T12:00:00Z"}]}
 ```
+
+A mirror source adds `"data_as_of": "2027-01-01T00:51:18Z"` (plus
+`"source": "mirror"`).
 
 `direction` is `in`/`out`; outgoing rows report `from: "me"`.
 Attachment-only messages have empty `text`. Tapback/reaction stubs are
@@ -254,7 +284,7 @@ concrete handle before `messages_send`, and the way to tell a group from an
 individual.
 
 ```json
-{"total": 12, "chats": [
+{"total": 12, "source": "live", "chats": [
   {"identifier": "chat-9", "display_name": "Weekend Crew", "service": "iMessage",
    "handle": "+15550001111", "message_count": 421,
    "last_activity": "2026-08-24T01:00:00Z",
@@ -262,13 +292,15 @@ individual.
 ```
 
 `participants` is capped at 8; `participant_count` is the real number.
+Mirror sources add `data_as_of`.
 
 ### messages_sync — auto
 
-Mirror chat.db history into `state_dir/index.db` for instant full-text
-search. Incremental by the monotone message ROWID (batched 2 000 rows per
-sqlite call, ~20 s budget, resumable — rerun until `truncated` disappears).
-Tapback stubs are excluded at the source.
+Mirror Messages history — the configured source, live chat.db or mirror —
+into `state_dir/index.db` for instant full-text search. Incremental by the
+monotone message ROWID (batched 2 000 rows per sqlite call, ~20 s budget,
+resumable — rerun until `truncated` disappears). Tapback stubs are excluded
+at the source.
 
 | Param | Type | Notes |
 |---|---|---|
@@ -276,8 +308,14 @@ Tapback stubs are excluded at the source.
 
 ```json
 {"synced": 127467, "batches": 64, "total_indexed": 347467,
- "data_as_of": "2026-08-25T16:58:55Z", "duration_ms": 8175}
+ "data_as_of": "2026-08-25T16:58:55Z", "duration_ms": 8175,
+ "source": "live"}
 ```
+
+`data_as_of` is the newest synced message date. `source` is `"live"` or
+`"mirror"`; a mirror also reports `source_data_as_of` (the snapshot time).
+The source is remembered with the index watermark, so `messages_search`
+echoes it.
 
 ### messages_search — auto
 
@@ -295,22 +333,25 @@ follow up with `messages_read(chat=…)`.
 {"total": 94, "results": [
   {"chat": "+1425…", "from": "me", "direction": "out",
    "date": "2026-06-06T20:11:00Z", "snippet": "just be at the [hackathon] …"}],
- "data_as_of": "241067"}
+ "data_as_of": "241067", "source": "live"}
 ```
 
 `data_as_of` is the sync watermark — cite it as your coverage window.
+`source` (and `source_data_as_of` for mirrors) is carried over from the
+last `messages_sync`.
 
 ### messages_unread — auto
 
 Per-chat unread counts (`is_from_me=0 AND is_read=0`), heaviest first.
-Real-time from chat.db; the input for digests.
+Read from the configured source (live chat.db or a mirror); the response
+carries `source` and, for mirrors, `data_as_of`. The input for digests.
 
 | Param | Type | Notes |
 |---|---|---|
 | limit | u32? | max chats, default 20, max 100 |
 
 ```json
-{"total": 2, "chats": [
+{"total": 2, "source": "live", "chats": [
   {"chat": "chat-9", "display_name": "Weekend Crew", "unread": 5,
    "last_activity": "2026-08-24T01:00:00Z"}]}
 ```
@@ -318,7 +359,8 @@ Real-time from chat.db; the input for digests.
 ### messages_attachments — auto
 
 Attachment METADATA only (name/mime/bytes/date), optionally scoped to one
-chat. Content stays on disk.
+chat. Content stays on disk. Response carries `source` and, for mirrors,
+`data_as_of`.
 
 | Param | Type | Notes |
 |---|---|---|
