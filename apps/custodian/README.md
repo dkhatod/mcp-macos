@@ -348,8 +348,9 @@ the approvals directory every 0.5 s (cheap, and survives the directory not
 existing yet). Manual run:
 `~/Applications/Custodian.app/Contents/MacOS/custodian --approver`
 (`--approvals-dir <dir>` for a non-default state dir). stderr goes to
-`~/.personai/state/chat/approver.err.log`; decisions are logged as one JSON
-event per line on stdout. The default state dir is `~/.personai/state`; if the
+`~/.personai/state/chat/approver.err.log`; prompt/answer/drop/dismiss events
+are logged as one JSON line each on stdout (`prompting`, `answered`, `dropped`,
+`dismissed`). The default state dir is `~/.personai/state`; if the
 server is started with a different `--state-dir`, launch the approver manually
 with `--approvals-dir <that state dir>/approvals`.
 

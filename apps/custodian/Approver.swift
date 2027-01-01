@@ -469,6 +469,8 @@ final class ApproverRunner: NSObject {
 
         prompting = true
         defer { prompting = false }
+        approverOut(["event": "prompting", "approval_id": req.id, "tool": req.tool,
+                     "scope": req.scope, "expires_at_unix": req.expiresAtUnix])
 
         switch showApprovalPrompt(req: req, now: now) {
         case .decision(let decision):
