@@ -80,13 +80,17 @@ Steps:
       sandbox entitlement.
 - [ ] Run `open -a apps/custodian/Custodian.app --args --choose`; pick
       `~/Library/Messages` (Cmd+Shift+G) — **human step**.
-- [ ] Run `--snapshot` from launchd (`launchctl submit`) — not from the shell —
-      and check `mirror.db` appears with a row count.
-- [ ] From a **no-FDA** launchd child, read `mirror.db` and count rows —
-      proves the mirror is a plain file.
+- [x] Run `--snapshot` from launchd (`launchctl submit`) — not from the shell —
+      and check `mirror.db` appears with a row count. (Observed: 400835 rows,
+      mirror at `~/.personai/state/chat/mirror.db`, 0600.)
+- [x] From a **no-FDA** launchd child, read `mirror.db` and count rows —
+      proves the mirror is a plain file. (Observed: 400835; same context denied
+      chat.db.)
 - [ ] Probe whether the sandboxed app can also read `Attachments/` (needed only
       for `messages_attachments` content; metadata stays in the DB).
-- [ ] Record the outcome in `docs/research/2026-12-31-tcc-grant-scoping.md` §3.
+- [x] Record the outcome in `docs/research/2026-12-31-tcc-grant-scoping.md` §3
+      (**passed**; two gotchas: sandboxed `NSHomeDirectory()` is the container,
+      and `.backup` leaves `-wal`/`-shm`).
 - [ ] If it fails: record the fallback — custodian runs unsandboxed and holds
       **FDA itself** (still removes FDA from the terminal; Task 1–3 unchanged),
       and drop Task 0's powerbox wording from Tasks 2 and 5.

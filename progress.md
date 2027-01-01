@@ -3,6 +3,19 @@
 Newest entry on top. Read top-to-bottom to reconstruct state; prepend after
 each session. `feature_list.json` is the authoritative feature/status map.
 
+## 2026-12-31 — Task 0 spike PASSED: zero-FDA Messages mirror works
+
+**Observed:** `apps/custodian` (ad-hoc signed, App Sandboxed, powerbox folder
+grant on `~/Library/Messages`, temp exception for `/.personai/state/chat/`)
+ran `sqlite3 .backup` under launchd — no Terminal attribution, no FDA — and
+produced `~/.personai/state/chat/mirror.db` with 400,835 rows, 0600 in a 0700
+dir. A no-FDA launchd child read the mirror (400835) while the same context
+was denied `chat.db`. Gotchas: sandboxed `NSHomeDirectory()` is the
+container (use `getpwuid`), and `.backup` leaves `-wal`/`-shm` to clean.
+
+**Next:** Task 1 — configurable Messages db path (`src/messages_source.rs`, CLI
+`--messages-chat-db`, env, config key) so `messages_*` can read the mirror.
+
 ## 2026-12-31 — Grant-scoped permissions: research + plan + spike
 
 **State:** planning only; no source changed. `./init.sh` untouched.

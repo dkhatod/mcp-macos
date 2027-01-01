@@ -4,7 +4,13 @@
 import Foundation
 import AppKit
 
-let home = URL(fileURLWithPath: NSHomeDirectory())
+// Inside the App Sandbox NSHomeDirectory() is the container; the temp
+// exception /.personai/state/chat/ is relative to the REAL home directory.
+func realHome() -> String {
+    if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir { return String(cString: dir) }
+    return NSHomeDirectory()
+}
+let home = URL(fileURLWithPath: realHome())
 let stateDir = home.appendingPathComponent(".personai/state/chat", isDirectory: true)
 let mirrorURL = stateDir.appendingPathComponent("mirror.db")
 let metaURL = stateDir.appendingPathComponent("mirror.json")
@@ -81,6 +87,10 @@ func snapshot() -> Int32 {
     let (rc, log) = run("/usr/bin/sqlite3", [chatdb.path, ".backup '\(tmp.path)'"])
     if rc != 0 { err("sqlite3 backup failed rc=\(rc): \(log)"); return 6 }
 
+    // Flatten WAL into the snapshot so the mirror is a single self-contained file.
+    _ = run("/usr/bin/sqlite3", [tmp.path, "PRAGMA journal_mode=DELETE;"])
+    for suffix in ["-wal", "-shm"] { try? FileManager.default.removeItem(at: URL(fileURLWithPath: tmp.path + suffix)) }
+
     let (rcCount, countOut) = run("/usr/bin/sqlite3", [tmp.path, "select count(*) from message;"])
     if rcCount != 0 { err("count failed rc=\(rcCount): \(countOut)"); return 7 }
     let rows = Int(countOut.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
@@ -92,6 +102,10 @@ func snapshot() -> Int32 {
             try FileManager.default.moveItem(at: tmp, to: mirrorURL)
         }
     } catch { err("rename failed: \(error)"); return 8 }
+
+    // The mirror is the whole message store: owner-only, like chat.db itself.
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDir.path)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mirrorURL.path)
 
     let iso = ISO8601DateFormatter().string(from: Date())
     let meta = "{\"at\":\"\(iso)\",\"rows\":\(rows),\"source\":\"\(chatdb.path)\"}"

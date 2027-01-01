@@ -1,6 +1,9 @@
 # Build
 /target
 
+# Custodian spike .app build output
+/apps/custodian/build/
+
 # macOS
 .DS_Store
 

@@ -97,10 +97,41 @@ folder through the standard file picker… macOS adds that folder to the app's
 sandbox. NSOpenPanel is magic like that."* (also notes a grant on `chat.db`
 alone does not cover the `-wal` file, and Attachments is a second grant).
 
-The sandbox extension is inherited by child processes, so a sandboxed helper
-can still run `sqlite3` against the granted folder. **Unverified on macOS
-27** — this is the single assumption the plan rests on, and Task 0 is the
-spike that falsifies or confirms it.
+### Resolved: the spike passed (Task 0, 2026-12-31, **Observed**)
+
+`apps/custodian` — ad-hoc signed, App Sandboxed, `com.apple.security.files.user-selected.read-write`
+plus a temp exception for `/.personai/state/chat/`, no network entitlement —
+ran the whole path on macOS 27:
+
+```console
+# folder picked once through NSOpenPanel; bookmark stored in the container defaults
+$ open "$PWD/apps/custodian/build/Custodian.app" --args --choose
+{"mirror":false,"rows":0,"data_as_of":"","bookmark":true}
+
+# snapshot run by launchd (no Terminal attribution, no FDA anywhere)
+$ launchctl submit -l cust-spike -- .../Custodian.app/Contents/MacOS/custodian --snapshot
+{"at":"2027-01-01T00:51:18Z","rows":400835,"source":"/Users/dkat/Library/Messages/chat.db"}
+
+# a no-FDA launchd child reads the mirror …
+$ sqlite3 ~/.personai/state/chat/mirror.db "select count(*) from message"   → 400835
+# … while the same context is still denied chat.db
+$ sqlite3 ~/Library/Messages/chat.db "select 1"   → authorization denied
+```
+
+So the powerbox folder grant is real on macOS 27 and the sandbox extension is
+inherited by the `sqlite3` child. Two gotchas found:
+
+1. **`NSHomeDirectory()` inside the sandbox is the container**
+   (`~/Library/Containers/com.dkat.mcp-macos.custodian/Data`), so a naive write
+   lands 680 MB of mirror inside the container. The custodian resolves the
+   real home via `getpwuid(getuid())`; the home-relative temp exception applies
+   to that real home and was granted.
+2. `.backup` leaves `-wal`/`-shm` beside the target; the custodian runs
+   `PRAGMA journal_mode=DELETE` and deletes them before the atomic rename, and
+   chmods the mirror to `0600` in a `0700` directory (it is the whole store).
+
+Mirror size: 679,944,192 B — a 1:1 copy of chat.db. Pruning by chat allowlist
+(Task 2) is what makes it smaller than the source.
 
 ## 4. Everything else is closed
 
