@@ -128,6 +128,16 @@ one grant:
 | `mcp-macosd.app` | launchd (`packaging/install-daemon.sh`) | Automation (Mail/Calendar/Messages/…) |
 | `Custodian.app` | launchd (`apps/custodian/install.sh`) | **one user-picked folder** (`~/Library/Messages`) via the system file picker — no Full Disk Access |
 
+Run `bash packaging/make-signing-cert.sh` **once** before
+`packaging/install-daemon.sh`: it creates a local self-signed code-signing
+identity (`mcp-macos local signing`, in its own keychain
+`~/Library/Keychains/mcp-macos-signing.keychain-db`) so the daemon's
+designated requirement is `identifier + certificate leaf` and its Automation
+grants survive rebuilds. Without it the install is ad-hoc signed and macOS
+treats every rebuild as a new app (re-approve Automation each time). The cert
+is self-signed, so `spctl` will reject the app — expected; TCC matches the
+leaf hash, not the trust chain.
+
 Messages tools read a SQLite **mirror** that the custodian keeps current at
 `~/.personai/state/chat/mirror.db` (`messages.chat_db`, `--messages-chat-db`,
 or `MCP_MACOS_CHAT_DB`); every mirror-sourced response carries

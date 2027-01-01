@@ -26,6 +26,8 @@ STATE_DIR="$HOME/.personai/state"
 SOCK="$STATE_DIR/mcp-macos.sock"
 UID_NUM=$(id -u)
 SIGN_ID="${MCP_MACOS_SIGN_ID:-mcp-macos local signing}"
+# Dedicated keychain made by packaging/make-signing-cert.sh (optional).
+SIGN_KC="$HOME/Library/Keychains/mcp-macos-signing.keychain-db"
 
 [ -f "$PLIST_SRC" ] || { echo "install-daemon: missing $PLIST_SRC" >&2; exit 1; }
 [ -f "$INFO_SRC" ] || { echo "install-daemon: missing $INFO_SRC" >&2; exit 1; }
@@ -50,14 +52,24 @@ plutil -lint "$APP_DST/Contents/Info.plist" >/dev/null
 
 # 4. Sign. A certificate-backed identity is what makes TCC grants survive
 #    rebuilds (an ad-hoc CDHash changes on every build).
-if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$SIGN_ID"; then
-  codesign --force --sign "$SIGN_ID" --identifier "$LABEL" "$APP_DST"
+if [ -f "$SIGN_KC" ]; then
+  security unlock-keychain -p mcp-macos-signing "$SIGN_KC" 2>/dev/null || true
+fi
+# Note: no -v — a local self-signed cert reports CSSMERR_TP_NOT_TRUSTED but
+# codesign signs with it fine, and TCC matches the csreq leaf hash either way.
+if security find-identity -p codesigning 2>/dev/null | grep -qF "$SIGN_ID"; then
+  if [ -f "$SIGN_KC" ]; then
+    codesign --force --sign "$SIGN_ID" --keychain "$SIGN_KC" --identifier "$LABEL" "$APP_DST"
+  else
+    codesign --force --sign "$SIGN_ID" --identifier "$LABEL" "$APP_DST"
+  fi
   echo "signed $APP_DST with '$SIGN_ID'"
 else
   codesign --force --sign - --identifier "$LABEL" "$APP_DST"
   echo "warning: signing identity '$SIGN_ID' not found — ad-hoc signed;" >&2
   echo "warning: macOS treats every rebuild as a new app, so Automation" >&2
   echo "warning: grants must be re-approved after each install." >&2
+  echo "warning: run packaging/make-signing-cert.sh once, then reinstall." >&2
 fi
 codesign -d -r- "$APP_DST" 2>&1 | sed 's/^/  /'
 
