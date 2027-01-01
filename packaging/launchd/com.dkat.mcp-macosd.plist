@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mcp-macosd LaunchAgent — the grant-scoped daemon.
+
+  Template: @HOME@ is replaced with the installing user's home directory by
+  packaging/install-daemon.sh when it writes
+  ~/Library/LaunchAgents/com.dkat.mcp-macosd.plist (launchd expands neither
+  ~ nor $VARS in ProgramArguments or SockPathName).
+
+  ProgramArguments points INTO the signed mcp-macosd.app bundle. That is what
+  detaches the process from the terminal's TCC attribution: a LaunchAgent
+  started from a bundle gets the bundle's own privacy identity
+  (com.dkat.mcp-macosd), so Automation grants for Mail/Calendar/Messages
+  attach to it, and the terminal — plus every shell command and other CLI
+  agent — keeps none. BundleProgram is deliberately NOT used: it is
+  SMAppService-only and launchctl bootstrap rejects it with
+  "Bootstrap failed: 5: Input/output error".
+
+  Sockets: launchd creates the listening unix socket with SockPathMode 384
+  (0600 decimal = rw-------) inside the 0700 state directory, and the job
+  picks the fd up with launch_activate_socket("Listener", …) (the fd is not
+  0). The daemon additionally rejects any peer whose uid differs from its own.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.dkat.mcp-macosd</string>
+
+  <!-- So System Settings -> General -> Login Items shows the mcp-macosd
+       bundle rather than an anonymous background executable. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.dkat.mcp-macosd</string>
+  </array>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HOME@/Applications/mcp-macosd.app/Contents/MacOS/mcp-macosd</string>
+    <string>--state-dir</string>
+    <string>@HOME@/.personai/state</string>
+  </array>
+
+  <key>Sockets</key>
+  <dict>
+    <key>Listener</key>
+    <dict>
+      <key>SockPathName</key>
+      <string>@HOME@/.personai/state/mcp-macos.sock</string>
+      <key>SockType</key>
+      <string>stream</string>
+      <key>SockPathMode</key>
+      <integer>384</integer>
+    </dict>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/mcp-macosd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/mcp-macosd.err.log</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

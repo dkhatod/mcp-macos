@@ -141,6 +141,50 @@ through the JSON envelope, AppleEvent `-1743` is recognized as a TCC
 denial too (`is_tcc_denial`). Denials carry actionable `fix` guidance
 (System Settings path) all the way to the agent.
 
+### Daemon transport (opt-in, `mcp-macosd` + `mcp-macos --daemon`)
+
+Today's default is stdio and stays stdio. But a stdio server is a child of the
+MCP client's terminal, so every TCC grant it uses is granted to the *terminal*
+and inherited by every shell command and every other CLI agent. The opt-in
+daemon path removes that:
+
+```
+ MCP client (pi, Claude, …)
+   │ stdio
+   ▼
+ mcp-macos --daemon          terminal child, does no AppleScript: ZERO TCC grants
+   │ unix socket  <state_dir>/mcp-macos.sock  (dir 0700, socket 0600, peer uid checked)
+   ▼
+ mcp-macosd                  LaunchAgent, ProgramArguments into signed mcp-macosd.app
+   └── own TCC identity (com.dkat.mcp-macosd): Automation to Mail / Calendar / Messages
+```
+
+- **Socket, not HTTP.** The socket is `<state_dir>/mcp-macos.sock`; the state
+  dir is tightened to `0700` and the socket to `0600`. Every accepted peer's
+  effective uid must equal the daemon's own (`SO_PEERCRED` on Linux,
+  `LOCAL_PEERCRED` on macOS, both via `UnixStream::peer_cred`); a foreign peer
+  is dropped before a byte of MCP traffic is read. There is no TCP listener,
+  no port, and no auth token to invent.
+- **launchd owns the listener when started as a job.** The LaunchAgent has a
+  `Sockets` dictionary (`SockPathName`, `SockType` stream, `SockPathMode`
+  384 = 0600) and the daemon picks the fd up with
+  `launch_activate_socket("Listener", …)` — the fd is not 0. Run directly
+  (tests, manual runs) the daemon binds the path itself with the same
+  permissions checks.
+- **The proxy is a byte pipe.** `mcp-macos --daemon` (or
+  `MCP_MACOS_TRANSPORT=socket`) connects, then copies stdin → socket and
+  socket → stdout. Framing is untouched: ndjson JSON-RPC arrives at the daemon
+  byte-identical. When the client closes stdin the proxy shuts the socket
+  write half and waits for in-flight responses; when the daemon drops the
+  connection first the proxy exits non-zero with an actionable message instead
+  of hanging. With no socket at all it fails immediately with one sentence
+  naming `packaging/install-daemon.sh` and the `launchctl bootstrap` command.
+- **Default path unchanged.** `mcp-macos` with no `--daemon` and no
+  `MCP_MACOS_TRANSPORT` serves in-process over stdio exactly as before.
+- **Sessions.** Each accepted connection is one rmcp session; clones of
+  `MacosServer` share the same inner state and per-group gates, so multiple
+  clients can coexist without a second copy of the token stores.
+
 ## 5. Safety model
 
 Soft-gated tools: `mail_send`, `mail_forward`, `mail_reply`,
@@ -233,9 +277,23 @@ correctness first, these are additive.
   SQL uses parameter-shaped literals built Rust-side.
 - **No amplification**: responses are capped, so a poisoned mailbox can't
   blow up an agent context or the server's memory.
-- **Local-only**: stdio transport; no listening sockets, no auth surface.
-  If HTTP transport is ever added, adopt the SSRF/IP-allowlist/auth-key
-  patterns from the MacOS-MCP review before exposing anything.
+- **Local-only, with one local socket in opt-in mode.** The default
+  transport is stdio: no sockets, no auth surface. `mcp-macos --daemon` adds
+  exactly one surface: a unix-domain socket at `<state_dir>/mcp-macos.sock`,
+  mode `0600` inside a `0700` directory, reachable only by processes running
+  as the same user — the daemon reads the peer's effective uid from the
+  kernel (`SO_PEERCRED` / `LOCAL_PEERCRED`) and drops any connection that
+  does not match its own before touching MCP traffic. Filesystem permission
+  and uid check are independent layers; neither is a network listener. What
+  the socket grants is what `mcp-macos` already grants a same-user terminal
+  child: the tool surface, with the SoftGate still requiring a human
+  confirmation token for every send/write, and tokens still living in the
+  same `0600` state-dir files. A same-user process could read those files or
+  run the client directly anyway; the socket adds no privilege escalation,
+  and the proxy process itself holds no TCC grants. There is no TCP port, no
+  HTTP transport and no browser-facing surface. If HTTP transport is ever
+  added, adopt the SSRF/IP-allowlist/auth-key patterns from the MacOS-MCP
+  review before exposing anything.
 
 Full policy: [safety.md](safety.md). Risk tiers per tool: [SECURITY.md](../SECURITY.md).
 
@@ -247,8 +305,10 @@ Full policy: [safety.md](safety.md). Risk tiers per tool: [SECURITY.md](../SECUR
 | 2 | JXA for structured results | native JSON/dates, survives coercion | AppleScript + python3 envelope (lossy, fragile quoting) |
 | 3 | Per-group token stores | single-use semantics without shared mutable gate state | one shared gate file |
 | 4 | Hand-written `list_tools` | static router stays; disabled groups hidden | runtime-built routers (complexity) |
-| 5 | stdio-only v1 | local threat model, zero auth surface | SSE/HTTP (deferred with security prerequisites) |
+| 5 | stdio by default (amended by 10) | v1 shipped stdio-only: local threat model, zero auth surface. Amended by 10: the default is still stdio/in-process, and the daemon path is a local unix socket — never HTTP | SSE/HTTP (deferred with security prerequisites) |
 | 6 | Read-only CI integration tests | CI runners can't approve TCC prompts; tests skip gracefully | headless automation grant hacks |
 | 7 | Metadata-only search | context discipline + privacy (bodies on explicit read) | full-text search returning bodies |
 | 8 | Tokens bound to the exact payload | an approval is for what the user saw, not for an action name; a swap is refused, never executed | action-only tokens (one token could retarget a recipient) |
 | 9 | 32-hex-char tokens | ~8 tokens of agent context per confirmation round trip; 128 bits never collides | 256-char tokens (64 tokens of context to say "yes") |
+| 10 | Unix-domain socket transport for the daemon (`mcp-macosd` ↔ `mcp-macos --daemon`) | A stdio server is a terminal child and cannot hold its own TCC identity. A per-user unix socket at `<state_dir>/mcp-macos.sock` is the smallest local IPC that lets a launchd-started daemon serve an unchanged stdio client: dir 0700, socket 0600 (same mode as launchd `SockPathMode` 384), peer uid must equal the daemon's euid (`SO_PEERCRED`/`LOCAL_PEERCRED`), byte-level proxy leaves framing untouched, no token to mint or leak | HTTP/SSE on localhost (network stack, port collisions, browser/SSRF surface, new auth); abstract-namespace socket (no filesystem permission, invisible to the user); XPC (Swift/ObjC-only) |
+| 11 | Grant-scoped process identities | TCC attaches grants to the *responsible* process, not to a binary: a bundle's own executable launched as a shell child still inherits the terminal's grants, and only launchd / Launch Services detach attribution (observed — docs/research/2026-12-31-tcc-grant-scoping.md). So the terminal-side `mcp-macos --daemon` proxy does no AppleScript (zero grants), the daemon bundle holds Automation, and the custodian holds a user-picked Messages folder grant instead of FDA. A certificate-backed signature keeps the designated requirement — and therefore the grant — stable across rebuilds | leaving every grant on the terminal (every shell command and CLI agent inherits it); `responsibility_spawnattrs_setdisclaim` (TCC client becomes the binary path, fragile across rebuilds) |

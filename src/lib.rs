@@ -26,6 +26,7 @@ pub mod index_schema;
 pub(crate) use personai_core::macos::run_jxa_json as run_jxa_json_pub;
 pub mod clipboard;
 pub mod contacts;
+pub mod daemon;
 pub mod mail;
 pub mod mail_index;
 pub mod messages;
@@ -34,6 +35,7 @@ pub mod messages_source;
 pub mod notifications;
 pub mod permissions;
 pub mod policy;
+pub mod proxy;
 pub mod reminders;
 pub mod util;
 
@@ -161,6 +163,7 @@ pub struct ServerState {
 /// Carries the effective Mail scope (`scope`) and configured identity/folder
 /// policy (`policy`) on top of the mutable toolset state; mail tools resolve
 /// and validate against them before delegating.
+#[derive(Clone)]
 pub struct MacosServer {
     pub state_dir: std::path::PathBuf,
     enabled: EnabledTools,

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mcp-macosd.app bundle template.
+
+  packaging/install-daemon.sh copies target/release/mcp-macosd into
+  Contents/MacOS/mcp-macosd and substitutes @VERSION@ from Cargo.toml.
+
+  The bundle exists to give the daemon a stable privacy identity: a program
+  started by launchd from a .app bundle gets its own TCC subject keyed to the
+  bundle identifier (com.dkat.mcp-macosd) instead of inheriting the Terminal's
+  grants. LSUIElement keeps it out of the Dock — it is a background daemon,
+  visible to the user in Login Items via the LaunchAgent's
+  AssociatedBundleIdentifiers.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.dkat.mcp-macosd</string>
+
+  <key>CFBundleExecutable</key>
+  <string>mcp-macosd</string>
+
+  <key>CFBundleName</key>
+  <string>mcp-macosd</string>
+
+  <key>CFBundleDisplayName</key>
+  <string>mcp-macosd</string>
+
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+
+  <key>CFBundleShortVersionString</key>
+  <string>@VERSION@</string>
+
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+
+  <key>LSUIElement</key>
+  <true/>
+
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
