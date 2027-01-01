@@ -96,8 +96,11 @@ paid for:
 - **macos** — same plus real `osascript` integration tests. Strictly
   read-only: no sends, no calendar writes, clipboard roundtrip restores the
   prior content.
-- **release** (tags `v*`) — builds release binary, packages
+- **release** (tags `v*`) — builds both release binaries, packages
+  `mcp-macos` and `mcp-macosd` into
   `mcp-macos-aarch64-apple-darwin.tar.gz` onto the GitHub release.
+  `Custodian.app` is compiled from source by `./install.sh` /
+  `apps/custodian/install.sh` (needs `swiftc`) and is not in the tarball.
   crates.io publishing stays a manual `cargo publish` by a maintainer with
   the token.
 

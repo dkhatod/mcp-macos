@@ -201,7 +201,10 @@ macOS gates Apple Events behind per-app Automation grants.
   `fix` field (see [tools.md](tools.md#error-shape)) instead of cryptic
   AppleEvent codes. Classification lives in
   `personai_core::macos::AppleError::{is_tcc_denial, hint}`.
-- `messages_read` additionally needs Full Disk Access for chat.db.
+- `messages_read` reads the live `chat.db` (which needs Full Disk
+  Access), or the custodian mirror at `~/.personai/state/chat/mirror.db`
+  via `messages.chat_db` / `--messages-chat-db` / `MCP_MACOS_CHAT_DB`
+  (no Full Disk Access; `./install.sh` sets this up).
 
 ## Extending a gated tool
 

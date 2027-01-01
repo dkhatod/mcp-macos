@@ -5,6 +5,87 @@ versions are semver (0.x: breaking changes bump minor).
 
 ## [Unreleased]
 
+### Added — Grant-scoped permissions (no Full Disk Access anywhere)
+- **Configurable Messages source with mirror provenance.** Precedence is
+  `--messages-chat-db` > `MCP_MACOS_CHAT_DB` > `messages.chat_db` in
+  `state_dir/mcp-macos.json` > live `~/Library/Messages/chat.db` (`~`
+  expands against `$HOME`). Every Messages response now carries
+  `"source":"live"|"mirror"`; mirror responses carry `data_as_of` (the
+  custodian's `mirror.json` `at`, else the file mtime), and index tools
+  carry `source_data_as_of`.
+- **Custodian.app** (`apps/custodian`) — App Sandboxed helper holding **one**
+  user-picked folder grant on `~/Library/Messages` (powerbox
+  security-scoped bookmark; not a TCC permission, no Full Disk Access). It
+  writes `~/.personai/state/chat/mirror.db` (0600 in a 0700 dir) with
+  `sqlite3 .backup` + WAL flatten; a LaunchAgent refreshes on
+  `chat.db-wal`/`chat.db` changes (`WatchPaths`) and at least every 300 s
+  (`StartInterval`), guarded by a single-flight lock. Optional chat
+  allowlist `~/.personai/state/chat/allow.json` prunes the mirror to named
+  chats and refuses to prune when zero chats match. `--status` prints a JSON
+  doctor; `install.sh`/`uninstall.sh` (`--revoke`, `--purge`) are
+  idempotent.
+- **`mcp-macosd` daemon + `mcp-macos --daemon` stdio proxy.** launchd
+  activates a unix socket at `~/.personai/state/mcp-macos.sock` (0600 in a
+  0700 dir, peer uid checked) from a signed `.app` bundle, so Automation
+  grants attach to `com.dkat.mcp-macosd` and not to the terminal. The proxy
+  holds no grants and forwards ndjson JSON-RPC byte-identically;
+  `MCP_MACOS_TRANSPORT=socket|stdio` is the env equivalent.
+- **Opt-in read escalation gate for Messages** (`read_gate.messages`:
+  `auto|ask|strict`, `read_deny.messages`, `read-allowlist.txt` with
+  `!scope` denies, append-only `read-audit.jsonl`,
+  `mcp-macos --answer <id> allow_once|always_allow|deny`, `--pending`).
+  Off by default. Approval ids are payload-bound, single-use and expire in
+  5 minutes; missing/unreadable/malformed answers are bounded refusals, never
+  allows; the gate never blocks under a server mutex. The approver contract
+  is specified in `docs/safety.md` for separate signed apps.
+- **Custodian native approval prompt.** A second LaunchAgent
+  (`com.dkat.mcp-macos.custodian.approver`) watches
+  `~/.personai/state/approvals/` and shows **Allow once / Always allow /
+  Deny** for pending read requests; headless answer/selftest modes and an
+  event log are included.
+- **Local signing identity** (`packaging/make-signing-cert.sh`): self-signed
+  `mcp-macos local signing` in its own keychain, giving the daemon a
+  designated requirement of `identifier + certificate leaf` so Automation
+  grants survive rebuilds.
+- **One-command installer** (`./install.sh`): checks prerequisites (one-line
+  failures), builds the release binaries, creates the signing identity,
+  installs and starts the daemon LaunchAgent and `Custodian.app`, opens the
+  folder picker (skipped when the grant already works), merges
+  `messages.chat_db` into `~/.personai/state/mcp-macos.json` without
+  clobbering existing keys or values, installs `mcp-macos` at
+  `~/.local/bin`, verifies the socket with a real MCP handshake, and prints
+  the copy-paste client block (pi / Oh My Pi / Claude Code / Cursor) with
+  resolved absolute paths plus a one-line verify command. Idempotent; flags
+  `--simple`, `--skip-daemon`, `--skip-custodian`, `--no-picker`,
+  `--no-build`, `--uninstall [--revoke] [--purge]`.
+
+### Changed
+- **README quickstart rewritten around two paths side by side**: *Simplest*
+  (`cargo install mcp-macos` + one JSON block, terminal is the grant holder)
+  and *Grant-scoped* (`./install.sh`). Exact prerequisites (macOS versions,
+  Rust ≥ 1.88, Xcode Command Line Tools, no sudo), the single manual click,
+  what remains manual, and undo commands are stated up front. Fixed the
+  client example that passed `~` in `--state-dir` (the server does not
+  tilde-expand CLI paths).
+- **Release artifacts cover both binaries**: `mcp-macos-aarch64-apple-darwin.tar.gz`
+  now packages `mcp-macos` and `mcp-macosd`. README says honestly that
+  `Custodian.app` is built from source (needs `swiftc`) and is not in the
+  release.
+- Documentation for grant-scoped permissions, the mirror, the daemon, the
+  read gate and the approver contract: `README.md`, `docs/safety.md`,
+  `docs/tools.md`, `docs/architecture.md`, `docs/development.md`,
+  `apps/custodian/README.md`.
+
+### Fixed
+- **`packaging/make-signing-cert.sh` was not idempotent**: it looked for the
+  identity with `security find-identity -v`, but a self-signed cert is never
+  "valid" (`CSSMERR_TP_NOT_TRUSTED`), so every re-run imported a duplicate
+  identity with the same name and `codesign --sign <name>` then failed with
+  "ambiguous" — breaking any second install. The check no longer uses `-v`;
+  if duplicates already exist the script prints the exact
+  `security delete-identity -Z <hash>` commands. Found while verifying the
+  one-command installer.
+
 ## [0.1.10] — 2026-08-31
 
 ### Security

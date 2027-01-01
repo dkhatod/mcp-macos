@@ -17,8 +17,19 @@ NAME="mcp-macos local signing"
 KC="$HOME/Library/Keychains/mcp-macos-signing.keychain-db"
 KC_PASS="mcp-macos-signing"
 
-if security find-identity -v -p codesigning "$KC" 2>/dev/null | grep -qF "$NAME"; then
+# No -v: a local self-signed cert is never "valid" (CSSMERR_TP_NOT_TRUSTED),
+# so -v matches nothing and a re-run would import a duplicate identity with
+# the same name — codesign then fails with "ambiguous".
+existing=$(security find-identity -p codesigning "$KC" 2>/dev/null | grep -cF "\"$NAME\"" || true)
+if [ "$existing" -ge 1 ]; then
   echo "identity '$NAME' already exists in $KC"
+  if [ "$existing" -gt 1 ]; then
+    echo "warning: $existing identities share the name '$NAME' — codesign reports that" >&2
+    echo "warning: as ambiguous. Keep the one your apps were signed with (TCC grants" >&2
+    echo "warning: are bound to its leaf hash) and delete the others:" >&2
+    security find-identity -p codesigning "$KC" 2>/dev/null | grep -F "\"$NAME\"" \
+      | sed "s|^[[:space:]]*[0-9]*) \([0-9A-F]*\) .*|  security delete-identity -Z \1 $KC|" >&2
+  fi
   exit 0
 fi
 

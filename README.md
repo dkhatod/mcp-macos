@@ -5,65 +5,200 @@ server that gives any MCP client safe, structured access to Apple Mail,
 Messages, Calendar, Reminders, Contacts, Notifications and the Clipboard on
 macOS.
 
-One Rust binary. One config line. Every tool returns bounded, paginated JSON
-designed for small local-model context windows.
+One Rust binary (plus an optional signed daemon and mirror helper). One
+config line. Every tool returns bounded, paginated JSON designed for small
+local-model context windows.
 
-Permissions are **grant-scoped** by default design: the terminal your MCP
-client runs in needs no Full Disk Access and no Automation grant. See
+Permissions are **grant-scoped** by design: the terminal your MCP client runs
+in needs no Full Disk Access and no Automation grant. See
 [Permissions](#permissions-without-full-disk-access).
 
+## Pick your path
+
+| | **Simplest** | **Grant-scoped (recommended)** |
+|---|---|---|
+| Command | `cargo install mcp-macos` | `git clone … && cd mcp-macos && ./install.sh` |
+| Client config | 1 JSON block | printed by the installer, absolute paths resolved |
+| Grant holder | your terminal | `mcp-macosd` daemon + `Custodian.app` (terminal holds none) |
+| Messages | live `chat.db` (needs Full Disk Access) | mirror via user-picked folder grant (no FDA) |
+| Human steps | Automation prompts | **1 folder-picker click** + Automation prompts |
+
+**Prerequisites (both paths):**
+
+- macOS 13 Ventura or later. The grant-scoped path needs **macOS 14 Sonoma
+  or later** (`Custodian.app`'s minimum).
+- Rust stable ≥ 1.88 (edition 2024) via [rustup](https://rustup.rs).
+- Xcode Command Line Tools: `xcode-select --install` (provides `cc`,
+  `swiftc`, `codesign`, `openssl`, `python3`).
+- `git` (clone only).
+- **No sudo at any step.** Only the build/install steps touch the network
+  (git clone + crates.io); the server itself makes no network calls.
+
+## Quickstart
+
+### Simplest — 1 line + 1 JSON block
+
+```sh
+cargo install mcp-macos        # or download the release tarball (see below)
 ```
-$ cargo install mcp-macos        # or download a release binary
+
+Add this block to your MCP client config (pi `~/.pi/agent/mcp.json`, Oh My
+Pi `~/.omp/agent/mcp.json`, Cursor/Windsurf `~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mcp-macos": {
+      "command": "/Users/YOU/.cargo/bin/mcp-macos"
+    }
+  }
+}
 ```
 
-## Quickstart (5 minutes)
+Claude Code: `claude mcp add mcp-macos -- /Users/YOU/.cargo/bin/mcp-macos`
 
-1. **Install** the binary (`cargo install mcp-macos`, or grab a prebuilt
-   `aarch64-apple-darwin` tarball from Releases).
-2. **Grant permissions** (first run only) — you choose the level:
-   - **Simple:** run `mcp-macos` in-process as a terminal child, call
-     `permissions_check`, approve the Automation prompts. The terminal is the
-     grant holder.
-   - **Grant-scoped (recommended):** `bash packaging/install-daemon.sh` gives
-     the server its own launchd identity, and (for Messages without Full Disk
-     Access) `bash apps/custodian/install.sh` proves a user-picked folder
-     grant on `~/Library/Messages`. See
-     [Permissions](#permissions-without-full-disk-access).
-3. **Wire it into your MCP client.** An installed binary does nothing until
-   your client's config registers it — the server only mounts at session
-   start. Give it a distinctive name: if another server already uses a
-   near-identical one (e.g. the unrelated `macos-mcp` desktop-automation
-   npm package), you may believe yours is connected when it isn't.
+No `args` are needed: the default state directory is
+`~/.personai/state` (do not pass `~` in `--state-dir` — it is not
+tilde-expanded).
 
-   Oh My Pi (`~/.omp/agent/mcp.json`, or project `.omp/mcp.json`):
+Verify the handshake before wiring a session:
 
-   ```json
-   {
-     "mcpServers": {
-       "mcp-macos": {
-         "command": "/Users/YOU/.cargo/bin/mcp-macos",
-         "args": ["--state-dir", "~/.personai/state"]
-       }
-     }
-   }
-   ```
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"verify","version":"0"}}}' | /Users/YOU/.cargo/bin/mcp-macos | grep -o '"serverInfo":{[^}]*}'
+```
 
-   Claude Code: `claude mcp add mcp-macos -- ~/.cargo/bin/mcp-macos`
+Expect `"serverInfo":{"name":"mcp-macos","version":"0.1.10"}`.
 
-   Cursor / Windsurf / generic (`mcp.json`): same shape as the OMP block
-   above under `"mcpServers"`.
+In this mode **your terminal is the grant holder**: the first
+Mail/Calendar call pops macOS Automation prompts (approve each app once), and
+Messages reads the live `~/Library/Messages/chat.db`, which requires Full
+Disk Access for that terminal. Nothing else needs FDA.
 
-4. **Verify the mount before real use.** Start a fresh session (servers do
-   not hot-load into running ones) and confirm your agent sees the tools:
+**Release tarball alternative:** download
+`mcp-macos-aarch64-apple-darwin.tar.gz` from Releases — it contains both
+`mcp-macos` (stdio server / daemon proxy) and `mcp-macosd` (the daemon) —
+and put `mcp-macos` on `PATH`. The release does **not** include
+`Custodian.app`: it is built from source by the grant-scoped installer
+(needs `swiftc` from the Command Line Tools). `cargo install` requires the
+crate to be published on crates.io; until then use the tarball or the
+one-command path below.
 
-   - OMP: `/mcp list` shows the server; ask the agent *"list your
-     mail-related tools"* — expect `mail_search`, `mail_read`,
-     `mail_list_accounts`.
-   - Any client: same question works; if the answer describes AppleScript
-     instead, the mount failed — check the config path and name collisions,
-     then restart the session.
+### Grant-scoped (recommended) — 1 command
 
-5. **Call a tool.** Example `mail_search` response:
+```sh
+git clone https://github.com/dkhatod/mcp-macos.git && cd mcp-macos && ./install.sh
+```
+
+There is **exactly one manual click**: the custodian's folder picker opens —
+choose `~/Library/Messages` and click **Grant** (the installer skips the
+picker when the grant already works). Everything else is automatic and
+idempotent; re-running is safe.
+
+What that one command does:
+
+1. Checks prerequisites and fails with one clear line if something is
+   missing (macOS version, `cargo`, `git`, `cc/swiftc/codesign/openssl`).
+2. Clones the sibling `personai-core` crate next to this repo if missing
+   (it is a local path dependency until published) and builds the release
+   binaries `mcp-macos` and `mcp-macosd`.
+3. Creates the local self-signed signing identity `mcp-macos local signing`
+   (once; idempotent) so the daemon's Automation grants survive rebuilds.
+4. Installs and starts the `mcp-macosd` LaunchAgent
+   (`~/Applications/mcp-macosd.app`, socket `~/.personai/state/mcp-macos.sock`).
+5. Installs and starts `Custodian.app` (folder grant on
+   `~/Library/Messages`, launchd refresh, optional chat allowlist, native
+   read-approval prompts), opens the folder picker, and takes the first
+   snapshot (`~/.personai/state/chat/mirror.db`).
+6. Writes/merges `~/.personai/state/mcp-macos.json` so Messages reads the
+   mirror: `{"messages":{"chat_db":"…/mirror.db"}}`. Existing keys and your
+   values are kept — it only fills `messages.chat_db` when absent or blank.
+7. Installs the stdio binary/proxy at `~/.local/bin/mcp-macos`.
+8. Verifies the daemon socket with a real MCP handshake, prints the custodian
+   status, and prints the exact client config below with resolved absolute
+   paths plus a one-line verify command.
+
+Printed client config (grant-scoped):
+
+```json
+{
+  "mcpServers": {
+    "mcp-macos": {
+      "command": "/Users/YOU/.local/bin/mcp-macos",
+      "args": ["--daemon", "--state-dir", "/Users/YOU/.personai/state"]
+    }
+  }
+}
+```
+
+`pi`: `pi mcp add mcp-macos -- /Users/YOU/.local/bin/mcp-macos --daemon --state-dir /Users/YOU/.personai/state`
+
+Claude Code: `claude mcp add mcp-macos -- /Users/YOU/.local/bin/mcp-macos --daemon --state-dir /Users/YOU/.personai/state`
+
+Flags: `--simple` (binary only, same as path 1), `--skip-daemon`,
+`--skip-custodian`, `--no-picker`, `--no-build`,
+`--uninstall [--revoke] [--purge]`, `-h`.
+
+### Wire it into your client
+
+Servers mount at session start — restart your client after editing config.
+An installed binary does nothing until a client registers it. Give it a
+distinctive name: if another server already uses a near-identical one (e.g.
+the unrelated `macos-mcp` desktop-automation npm package), you may believe
+yours is connected when it isn't.
+
+| Client | Where |
+|---|---|
+| pi | `~/.pi/agent/mcp.json` (or `pi mcp add mcp-macos -- <cmd> [args]`) |
+| Oh My Pi | `~/.omp/agent/mcp.json` or project `.omp/mcp.json` |
+| Claude Code | `claude mcp add mcp-macos -- <cmd> [args]` |
+| Cursor / Windsurf | `~/.cursor/mcp.json` |
+
+All take the same `mcpServers` JSON shape shown above.
+
+### Verify the mount before real use
+
+- Any client: ask the agent *"list your mail-related tools"* — expect
+  `mail_search`, `mail_read`, `mail_list_accounts`. If the answer describes
+  AppleScript instead, the mount failed — check the config path and name
+  collisions, then restart the session.
+- pi / Oh My Pi: `/mcp list` (or `pi mcp list`) shows the server.
+- Or run the one-line verify command the installer printed.
+
+### What you still have to click or know
+
+- **Grant-scoped:** the folder picker (`~/Library/Messages` → Grant) and the
+  macOS Automation prompts for **`mcp-macosd`** on the first
+  Mail/Calendar/Messages call. `spctl`/Gatekeeper rejecting the self-signed
+  app is expected; TCC matches the certificate leaf hash.
+- **Simplest:** the Automation prompts for your terminal on first use, plus
+  Full Disk Access for the terminal if you want live Messages.
+- Tools that read a mirror say `"source":"mirror"` and `data_as_of`; never
+  present that as live.
+
+### Undo
+
+```sh
+./install.sh --uninstall                     # daemon + Custodian.app + ~/.local/bin/mcp-macos
+./install.sh --uninstall --revoke            # also revoke the ~/Library/Messages folder grant
+./install.sh --uninstall --revoke --purge    # also delete ~/.personai/state/chat and messages.chat_db from the config
+```
+
+Without `--purge` the config, mirror and the local signing identity are kept
+for a quick reinstall. To remove the signing identity too:
+
+```sh
+security delete-keychain ~/Library/Keychains/mcp-macos-signing.keychain-db
+```
+
+Simplest path: `cargo uninstall mcp-macos` (or delete the tarball binary)
+and remove the `mcpServers` entry from your client config. Under the hood
+the pieces can also be removed individually:
+`apps/custodian/uninstall.sh [--revoke] [--purge]`, and
+`launchctl bootout gui/$(id -u)/com.dkat.mcp-macosd` plus deleting
+`~/Library/LaunchAgents/com.dkat.mcp-macosd.plist` and
+`~/Applications/mcp-macosd.app`.
+
+Example `mail_search` response:
 
 ```json
 {
@@ -128,7 +263,8 @@ one grant:
 | `mcp-macosd.app` | launchd (`packaging/install-daemon.sh`) | Automation (Mail/Calendar/Messages/…) |
 | `Custodian.app` | launchd (`apps/custodian/install.sh`) | **one user-picked folder** (`~/Library/Messages`) via the system file picker — no Full Disk Access |
 
-Run `bash packaging/make-signing-cert.sh` **once** before
+`./install.sh` performs all three steps for you. Under the hood it runs
+`packaging/make-signing-cert.sh` **once** before
 `packaging/install-daemon.sh`: it creates a local self-signed code-signing
 identity (`mcp-macos local signing`, in its own keychain
 `~/Library/Keychains/mcp-macos-signing.keychain-db`) so the daemon's
@@ -139,8 +275,9 @@ is self-signed, so `spctl` will reject the app — expected; TCC matches the
 leaf hash, not the trust chain.
 
 Messages tools read a SQLite **mirror** that the custodian keeps current at
-`~/.personai/state/chat/mirror.db` (`messages.chat_db`, `--messages-chat-db`,
-or `MCP_MACOS_CHAT_DB`); every mirror-sourced response carries
+`~/.personai/state/chat/mirror.db` (`messages.chat_db`,
+`--messages-chat-db`, or `MCP_MACOS_CHAT_DB`); the installer writes the
+config key for you. Every mirror-sourced response carries
 `"source":"mirror"` and `data_as_of`. The custodian can prune the mirror to
 named chats with `~/.personai/state/chat/allow.json`.
 
@@ -183,15 +320,18 @@ Groups: `mail`, `messages`, `calendar`, `contacts`, `reminders`,
 
 ## Requirements
 
-- macOS (any Apple Silicon or Intel Mac; binaries built for aarch64, x86_64
-  via `cargo build --release`).
+- macOS 13 Ventura+ (macOS 14 Sonoma+ for the Custodian app / grant-scoped
+  path). Apple Silicon or Intel (release tarballs are aarch64; `cargo build
+  --release` builds either).
+- Rust stable ≥ 1.88 (edition 2024) for building from source.
+- Xcode Command Line Tools (`xcode-select --install`) for `cc`, `swiftc`,
+  `codesign`, `openssl`, `python3`. No sudo anywhere.
 - **Automation permission** for Mail and Calendar (the `permissions_check`
-  doctor walks you through it) — attach it to `mcp-macosd` with the daemon
-  install, or to your terminal in the simple in-process setup.
-- **Messages without Full Disk Access:** install the custodian
-  (`apps/custodian/install.sh`), pick `~/Library/Messages` once, and point
-  the server at the mirror (`{"messages":{"chat_db":"~/.personai/state/chat/mirror.db"}}`).
-  Nothing else in this server needs FDA.
+  doctor walks you through it) — attach it to `mcp-macosd` with the
+  grant-scoped install, or to your terminal in the simple in-process setup.
+- **Messages without Full Disk Access:** the grant-scoped installer sets up
+  the custodian and points the server at the mirror. Nothing else in this
+  server needs FDA.
 - **Troubleshooting** — `messages_read` parse errors ("trailing
   characters"): re-run with `MCP_MACOS_DEBUG_RAW=1` and share the captured
   HEAD/TAIL stderr dump.

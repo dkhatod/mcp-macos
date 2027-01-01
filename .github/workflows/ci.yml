@@ -47,10 +47,14 @@ jobs:
       - name: Clone personai-core next to this repo (path dependency resolves ../personai-core)
         run: git clone --depth 1 https://github.com/dkhatod/personai-core.git ../personai-core
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
+      - run: cargo build --release --bin mcp-macos --bin mcp-macosd
       - name: Package (aarch64-apple-darwin)
         run: |
-          tar czf mcp-macos-aarch64-apple-darwin.tar.gz -C target/release mcp-macos
+          # Both binaries docs tell people to run: mcp-macos (stdio server /
+          # --daemon proxy) and mcp-macosd (the signed LaunchAgent daemon).
+          # Custodian.app is built from source by install.sh / apps/custodian
+          # and is not part of this tarball.
+          tar czf mcp-macos-aarch64-apple-darwin.tar.gz -C target/release mcp-macos mcp-macosd
       - uses: softprops/action-gh-release@v2
         with:
           files: mcp-macos-aarch64-apple-darwin.tar.gz
