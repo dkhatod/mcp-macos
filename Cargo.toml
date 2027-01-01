@@ -1,11 +1,11 @@
 [package]
 name = "mcp-macos"
-version = "0.1.10"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "MCP server exposing Apple Mail, Messages, Calendar, Notifications, and Clipboard to any MCP client"
-repository = "https://github.com/dkat/mcp-macos"
+repository = "https://github.com/dkhatod/mcp-macos"
 keywords = ["macos", "applescript", "mcp", "apple-mail", "calendar"]
 categories = ["development-tools"]
 readme = "README.md"

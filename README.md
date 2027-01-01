@@ -67,7 +67,7 @@ Verify the handshake before wiring a session:
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"verify","version":"0"}}}' | /Users/YOU/.cargo/bin/mcp-macos | grep -o '"serverInfo":{[^}]*}'
 ```
 
-Expect `"serverInfo":{"name":"mcp-macos","version":"0.1.10"}`.
+Expect `"serverInfo":{"name":"mcp-macos","version":"0.2.0"}`.
 
 In this mode **your terminal is the grant holder**: the first
 Mail/Calendar call pops macOS Automation prompts (approve each app once), and

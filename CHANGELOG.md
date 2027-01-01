@@ -5,6 +5,8 @@ versions are semver (0.x: breaking changes bump minor).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-31
+
 ### Added — Grant-scoped permissions (no Full Disk Access anywhere)
 - **Configurable Messages source with mirror provenance.** Precedence is
   `--messages-chat-db` > `MCP_MACOS_CHAT_DB` > `messages.chat_db` in
