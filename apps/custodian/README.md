@@ -9,10 +9,10 @@ process that talks to your MCP client holds no grants at all. No network.
 |---|---|
 | Bundle id | `com.dkat.mcp-macos.custodian` (keep it: the grant is keyed to it) |
 | Signing | ad-hoc (`codesign --sign -`); rebuilds change the cdhash but not the bundle id, so the grant survives |
-| Entitlements | `app-sandbox`, `files.user-selected.read-write`, temp exception `/.personai/state/chat/` (home-relative) |
+| Entitlements | `app-sandbox`, `files.user-selected.read-write`, temp exceptions `/.personai/state/chat/` and `/.personai/state/approvals/` (home-relative) |
 | Grant | security-scoped bookmark for `~/Library/Messages`, stored in the sandbox container defaults |
-| Output | `~/.personai/state/chat/mirror.db` (0600, dir 0700), `mirror.json`, `run.json` |
-| Modes | `--choose` (the one human step) · `--snapshot` (default) · `--status` |
+| Output | `~/.personai/state/chat/mirror.db` (0600, dir 0700), `mirror.json`, `run.json`; approver answers to `~/.personai/state/approvals/<id>.answer.json` |
+| Modes | `--choose` (the one human step) · `--snapshot` (default) · `--status` · `--approver` (native read-approval prompts) |
 
 ## How the grant works
 
@@ -41,22 +41,22 @@ grant.
 ## Install and uninstall
 
 ```sh
-apps/custodian/install.sh      # build -> ~/Applications/Custodian.app -> plist -> bootstrap
-apps/custodian/uninstall.sh    # bootout + remove plist + remove ~/Applications/Custodian.app
+apps/custodian/install.sh      # build -> ~/Applications/Custodian.app -> 2 plists -> bootstrap
+apps/custodian/uninstall.sh    # bootout both jobs + remove plists + remove app
 ```
 
 Both are idempotent and safe to re-run. `install.sh` renders
 [`packaging/launchd/com.dkat.mcp-macos.custodian.plist`](../../packaging/launchd/com.dkat.mcp-macos.custodian.plist)
 into `~/Library/LaunchAgents/` (the `@HOME@` token becomes your home
 directory; launchd does not expand `~` in `ProgramArguments` or
-`WatchPaths`), bootstraps it, waits for the first snapshot to land and prints
-`--status`.
+`WatchPaths`), bootstraps it and the approver job (see **Approver** below),
+waits for the first snapshot to land and prints `--status`.
 
 `uninstall.sh` options:
 
 | Flag | Effect |
 |---|---|
-| *(none)* | bootout the job, remove the plist and `~/Applications/Custodian.app`; keeps the grant, the mirror and `allow.json` |
+| *(none)* | bootout both jobs (snapshot + approver), remove both plists and `~/Applications/Custodian.app`; keeps the grant, the mirror and `allow.json` |
 | `--revoke` | also deletes `~/Library/Containers/com.dkat.mcp-macos.custodian` → **deletes the bookmark = revokes the folder grant** |
 | `--purge` | also deletes `~/.personai/state/chat` (mirror, metadata, allowlist) |
 
@@ -235,6 +235,174 @@ messages / 680 MB → 2 chats / 170,110 messages / 278 MB, `integrity_check` ok.
 - Changing `allow.json` takes effect on the next snapshot (the next
   WatchPaths/StartInterval run, or trigger the CLI).
 
+## Approver — the native human-facing approver
+
+The read-escalation gate (`docs/safety.md`, "Read escalation gate") publishes a
+request file when an agent asks for a read outside the allowlist and **does not
+execute**. Custodian is the native approver for that request: while it runs, a
+new `<state-dir>/approvals/<id>.request.json` puts a foreground prompt on
+screen, and only a human click writes `<id>.answer.json`. Nothing is written
+when the human does nothing, and the agent's narration is never an input.
+
+### How the prompt appears (and why not a notification)
+
+**Decision: a foreground `NSAlert` panel, not a
+`UNUserNotificationCenter` banner.**
+
+- An alert works from a launchd `LSUIElement` agent with **no notification
+  permission**: no authorization prompt, no silent drop when Notifications are
+  off or a Focus mode is on. A security decision should not depend on a
+  notification setting.
+- The required content — tool, exact scope, exact args, bounded preview, id,
+  expiry — is longer than a banner and must be shown verbatim. A banner cannot
+  display it, and acting on a banner needs a registered category + delegate
+  that still cannot show the full payload.
+- `NSAlert.runModal()` puts three explicit labelled buttons in the same surface
+  as the evidence, and closing the window is unambiguously "no answer". A
+  banner can be missed or dismissed accidentally and then silently time out;
+  the modal panel blocks until the human chooses or the request expires.
+
+It is a plain AppKit window owned by Custodian.app — the agent can write files
+in the approvals directory, but it cannot draw into or answer this panel.
+
+The panel shows (monospaced, read-only, selectable plain text — never markup):
+
+```
+tool:    messages_read
+scope:   messages:read:Mom
+id:      <32 hex>
+expires: in 287s (unix <expires_at_unix>)
+
+args:
+{"chat":"Mom","limit":20,"offset":null}
+
+preview:
+messages_read scope=messages:read:Mom args={"chat":"Mom","limit":20}
+```
+
+Rendering is bounded by trusted code before display: `preview` to 400 chars and
+`args` to 1200 chars, each with an explicit `…[+N chars truncated]` notice; the
+strings are rendered as plain `NSTextView` text, so a chat name like
+`<b>Mom & Dad</b>` is shown literally, never interpreted.
+
+**Buttons:** `Deny` (first added = default, so a stray Return never approves),
+`Allow once`, `Always allow`. A click maps to the request id shown in the panel
+and is written atomically (private `.tmp` in the same directory, `0600`,
+`rename(2)`) as `{"answered_at_unix":N,"decision":"allow_once"}` (or
+`always_allow`, `deny`) to `<id>.answer.json`. The server reads the verdict on
+the agent's re-invocation: `allow_once` executes once, `always_allow` appends
+the exact scope to `read-allowlist.txt` and executes, `deny` refuses.
+Custodian itself never edits `read-allowlist.txt`; that stays server-side.
+
+### Queue, expiry, closing the panel
+
+- **One prompt at a time**, pending requests ordered by
+  `(created_at_unix, id)`; the next request prompts after the current one is
+  answered or dropped.
+- **Expired is dropped**: a request with `now >= expires_at_unix` is never
+  prompted and never answered. A request that expires while its panel is open
+  is aborted by a timer; a click after expiry writes nothing.
+- **Closing the window** (or Escape/Cmd-W) writes **no** answer file and the
+  request is not re-prompted during this approver run — it stays unanswered
+  (the server returns `approval_pending` until expiry; answer it any time with
+  `mcp-macos --state-dir ~/.personai/state --answer <id> <decision>`).
+- **Nothing is written when the human does nothing.** Clicking is the only
+  cause of an answer file in the UI path.
+- If the answer file cannot be written (sandbox/entitlement problem), Custodian
+  shows an explicit error panel instead of pretending success: the server sees
+  no answer and never allows the call.
+
+### Answering, pausing, denying everything
+
+| Intent | How |
+|---|---|
+| Answer one request | click **Allow once** / **Always allow** / **Deny** in the panel |
+| Pause prompting (still running) | `~/Applications/Custodian.app/Contents/MacOS/custodian --approver-pause` — writes `~/.personai/state/chat/approver.paused`; pending requests stay unanswered until expiry |
+| Resume prompting | `… --approver-resume` |
+| Deny every pending request now | `… --approver-deny-all` (writes `deny` for each unexpired unanswered request; skips expired) |
+| Stop the approver entirely (hard pause) | `launchctl bootout gui/$(id -u)/com.dkat.mcp-macos.custodian.approver` (re-enable with `install.sh`) |
+| Permanent deny for a scope | add a `!messages:read:Secret` line to `~/.personai/state/read-allowlist.txt` (server policy: deny always wins, no prompt) |
+| Answer from a terminal | `mcp-macos --state-dir ~/.personai/state --answer <id> allow_once\|always_allow\|deny` |
+
+**What happens when Custodian is not running:** nobody answers. If the server
+can still publish the request file the agent gets
+`{"status":"approval_pending"}` until the id expires; if the approvals
+directory is not writable it gets
+`{"status":"denied","verdict":"denied_no_approver"}`. In both cases the read
+**never executes** — there is no auto-allow fallback. If you want the gate
+readable by agents with no approver, set `read_gate: "auto"` in
+`mcp-macos.json` explicitly.
+
+### Launching it
+
+`install.sh` installed and bootstrapped **two** jobs:
+
+| Job | Plist | Runs |
+|---|---|---|
+| `com.dkat.mcp-macos.custodian` | `packaging/launchd/com.dkat.mcp-macos.custodian.plist` | `custodian --snapshot` on WatchPaths + every 300 s |
+| `com.dkat.mcp-macos.custodian.approver` | `apps/custodian/com.dkat.mcp-macos.custodian.approver.plist` | `custodian --approver` (KeepAlive, watches `~/.personai/state/approvals/`) |
+
+Both point into the signed app bundle; the approver job runs in the Aqua
+session (`LimitLoadToSessionType Aqua`) so it can show its window. It polls
+the approvals directory every 0.5 s (cheap, and survives the directory not
+existing yet). Manual run:
+`~/Applications/Custodian.app/Contents/MacOS/custodian --approver`
+(`--approvals-dir <dir>` for a non-default state dir). stderr goes to
+`~/.personai/state/chat/approver.err.log`; decisions are logged as one JSON
+event per line on stdout. The default state dir is `~/.personai/state`; if the
+server is started with a different `--state-dir`, launch the approver manually
+with `--approvals-dir <that state dir>/approvals`.
+
+### Sandbox, signature and grant consequences
+
+- `custodian.entitlements` gains one home-relative temp exception:
+  `/.personai/state/approvals/` (read-write). It needs read for
+  `<id>.request.json` and write for `<id>.answer.json`; it still does **not**
+  get the Messages grant for this mode and never writes the allowlist or the
+  audit file.
+- The rebuild changes the ad-hoc cdhash (new designated requirement), **not**
+  the bundle id. The powerbox bookmark lives in the sandbox container keyed to
+  the bundle id, so the folder grant survives: verified with `--status` after
+  rebuilding and after `install.sh` (`grant: "ok"`). If a future change ever
+  makes `--status` report `grant` other than `ok`/`stale`, re-grant with this
+  one-line command (verbatim):
+  ```sh
+  open -a ~/Applications/Custodian.app --args --choose
+  ```
+- `--status` now also reports the approver queue:
+  `"approvals":{"path":…,"present":…,"readable":…,"pending":N,"expired":N,"answered":N,"invalid":N,"paused":…}`.
+
+### Verifying the approver
+
+```sh
+# 1. Headless contract checks (no UI, no click): parse, bounds, ordering,
+#    expiry drop, atomic answer write, deny-all. Builds first.
+apps/custodian/selftest-approver.sh
+
+# 2. Apply a decision to one synthetic request file (headless)
+APV=~/.personai/state/approvals; mkdir -p "$APV"
+ID=0123456789abcdef0123456789abcdef
+cat > "$APV/$ID.request.json" <<'EOF'
+{"id":"0123456789abcdef0123456789abcdef","tool":"messages_read","args":{"chat":"Mom","limit":20,"offset":null},"scope":"messages:read:Mom","preview":"messages_read scope=messages:read:Mom","created_at_unix":1000,"expires_at_unix":9999999999}
+EOF
+~/Applications/Custodian.app/Contents/MacOS/custodian --approver-answer "$APV/$ID.request.json" allow_once
+cat "$APV/$ID.answer.json"     # {"answered_at_unix":…,"decision":"allow_once"}
+rm -f "$APV/$ID.request.json" "$APV/$ID.answer.json"
+
+# 3. Live prompt (one human click): create/inspect a pending request, watch the
+#    panel appear with tool/scope/args/preview and three buttons, click one,
+#    then confirm the answer file landed and no temp file remains.
+ls -la "$APV"
+~/Applications/Custodian.app/Contents/MacOS/custodian --status | grep -o '"approvals":{[^}]*}'
+
+# 4. Real end-to-end through the gate: set read_gate.messages = "ask" in
+#    ~/.personai/state/mcp-macos.json, call an out-of-allowlist Messages read,
+#    click in the panel, re-invoke with the approval_id, and check
+#    ~/.personai/state/read-audit.jsonl for allowed_once / always_allowed /
+#    denied.
+mcp-macos --state-dir ~/.personai/state --pending
+```
+
 ## What to verify
 
 ```sh
@@ -262,8 +430,12 @@ If `--status` is unhealthy, `problems` names the fix (almost always
 | Path | Role |
 |---|---|
 | `apps/custodian/main.swift` | `--choose` / `--snapshot` / `--status` |
-| `apps/custodian/Info.plist`, `custodian.entitlements` | bundle id, `LSUIElement`, the three entitlements |
-| `apps/custodian/build.sh` | `swiftc` → bundle → ad-hoc `codesign` |
+| `apps/custodian/Approver.swift` | approver contract: parse/validate/bounds/expiry/ordering, atomic answer write, NSAlert prompt, headless modes, selftest |
+| `apps/custodian/Info.plist`, `custodian.entitlements` | bundle id, `LSUIElement`, sandbox + chat/approvals temp exceptions |
+| `apps/custodian/build.sh` | `swiftc` (main + Approver) → bundle → ad-hoc `codesign` |
+| `apps/custodian/selftest-approver.sh` | headless approver contract verification |
+| `apps/custodian/com.dkat.mcp-macos.custodian.approver.plist` | approver LaunchAgent template (`@HOME@` rendered by `install.sh`) |
 | `apps/custodian/install.sh`, `uninstall.sh` | install/update, remove/revoke/purge |
 | `packaging/launchd/com.dkat.mcp-macos.custodian.plist` | LaunchAgent template (`@HOME@` rendered by `install.sh`) |
-| `~/.personai/state/chat/` | `mirror.db`, `mirror.json`, `run.json`, `allow.json`, `custodian.lock` |
+| `~/.personai/state/chat/` | `mirror.db`, `mirror.json`, `run.json`, `allow.json`, `custodian.lock`, `approver.paused` |
+| `~/.personai/state/approvals/` | gate request files (`<id>.request.json`) and Custodian's answers (`<id>.answer.json`) |

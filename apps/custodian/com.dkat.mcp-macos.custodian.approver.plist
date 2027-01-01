@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  mcp-macos custodian approver LaunchAgent.
+
+  Template: apps/custodian/install.sh replaces @HOME@ with the installing
+  user's home directory and writes ~/Library/LaunchAgents/ on install.
+
+  This job keeps Custodian running so it can watch
+  ~/.personai/state/approvals/ and show a native prompt (Allow once /
+  Always allow / Deny) whenever the read-escalation gate publishes a request.
+  It never answers on its own: no click means no answer file, and the server
+  refuses the read (approval_pending / denied_no_approver), never auto-allows.
+
+  KeepAlive restarts it if it exits; ThrottleInterval 10 bounds a crash loop.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.dkat.mcp-macos.custodian.approver</string>
+
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.dkat.mcp-macos.custodian</string>
+  </array>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HOME@/Applications/Custodian.app/Contents/MacOS/custodian</string>
+    <string>--approver</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.personai/state/chat/approver.err.log</string>
+</dict>
+</plist>
